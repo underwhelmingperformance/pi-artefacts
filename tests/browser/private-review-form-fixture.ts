@@ -103,13 +103,13 @@ export async function addElementPin(
 	label: string,
 	comment: string,
 ): Promise<void> {
-	await page.getByRole("button", { name: "Pick element", exact: true }).click();
+	await page.getByRole("button", { name: "Point on page", exact: true }).click();
 	await expect(page.getByRole("status", { name: "Element picker" })).toContainText("Keyboard:");
 	await preview.getByText(label, { exact: true }).click();
-	const composer = page.getByRole("region", { name: "Element pin", exact: true });
-	const editor = composer.getByRole("textbox", { name: "Element comment", exact: true });
+	const composer = page.getByRole("region", { name: "Selected detail", exact: true });
+	const editor = composer.getByRole("textbox", { name: "Comment on this detail", exact: true });
 	await editor.fill(comment);
-	await submitComment(page, composer.getByRole("button", { name: "Add comment", exact: true }), comment);
+	await submitComment(page, composer.getByRole("button", { name: "Keep private", exact: true }), comment);
 	await expect(page.locator("#comment-composer")).toBeHidden();
-	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+	await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
 }

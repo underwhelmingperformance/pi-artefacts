@@ -1,36 +1,90 @@
-#open-comment {
-	margin-inline-start: 0.625rem;
+main:where(:has(#show-rendition[aria-pressed="true"]):has(#interactive-diagnostics:not([open]))) {
+	@apply grid grid-cols-[minmax(0,1fr)_fit-content(32%)] items-center gap-x-3;
 }
 
-@media (max-width: 38rem) {
-	#open-comment {
-		margin-inline-start: 0;
-	}
+main > :not(header, .viewer-files) {
+	@apply col-span-full;
+}
+
+header h1 {
+	@apply min-w-0 flex-[0_1_auto];
+}
+
+.version {
+	@apply me-auto bg-transparent p-0 font-[450];
+}
+
+header summary,
+#interactive-diagnostics summary {
+	@apply list-none py-2;
+}
+
+header summary:hover,
+#interactive-diagnostics summary:hover {
+	@apply underline underline-offset-2;
+}
+
+header details[open] summary,
+#interactive-diagnostics[open] summary {
+	@apply font-[600] text-accent;
+}
+
+#review-layout {
+	@apply border-0 border-t border-solid border-divider;
+}
+
+#view-mode button {
+	@apply border-transparent bg-transparent px-2 text-muted;
+}
+
+#view-mode button:enabled:hover {
+	@apply bg-subtle;
+}
+
+#view-mode button[aria-pressed="true"] {
+	@apply bg-subtle text-accent;
+}
+
+#run-artefact::before {
+	@apply me-2 inline-block;
+	content: "";
+	border-block: 0.35em solid transparent;
+	border-inline-start: 0.55em solid currentColor;
 }
 
 #earlier-pins-status:empty,
+#copy-status:empty,
 #comment-status:empty {
 	@apply m-0;
 }
 
 .viewer-files:has(#interactive-diagnostics:not([open])) {
-	@apply grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] items-center gap-x-3;
+	@apply grid grid-cols-[minmax(0,max-content)_minmax(0,1fr)] items-center;
 }
 
 .viewer-files:has(#interactive-diagnostics:not([open])) nav ul {
-	@apply my-0 py-0.5;
+	@apply my-0 ms-3 py-0.5;
 }
 
 #comment-targets {
-	@apply flex min-w-0 flex-wrap items-center gap-1 rounded-[0.625rem] bg-subtle p-1;
+	@apply ms-auto flex min-w-0 flex-wrap items-center gap-1;
 }
 
 #comment-targets-label {
-	@apply px-2 text-[0.875rem] font-[600];
+	@apply sr-only;
 }
 
-#select-passage {
-	@apply w-[8.25rem];
+#comments > summary {
+	@apply list-none;
+}
+
+#comments > summary::after {
+	@apply ms-2 inline-block size-1.5 rotate-45 border-0 border-e border-b border-solid align-[0.1875rem];
+	content: "";
+}
+
+#comments[open] > summary::after {
+	@apply rotate-225 align-baseline;
 }
 
 #passage-help {
@@ -42,52 +96,169 @@
 }
 
 #viewer-comments:has(section:not([hidden]), #comments[open], #comment-status:not(:empty), > button:not([hidden])) {
-	@apply col-span-full row-start-2;
+	@apply col-span-full row-start-2 box-border rounded-[1rem] border border-solid border-divider bg-subtle p-4 text-[0.9375rem];
 }
 
 @media (max-width: 38rem) {
+	main:where(:has(#show-rendition[aria-pressed="true"]):has(#interactive-diagnostics:not([open]))) {
+		@apply gap-x-2;
+	}
+
+	header h1 {
+		@apply min-w-[5rem] text-[1rem];
+	}
+
+	header details,
+	.version,
+	#interactive-diagnostics {
+		@apply text-[0.75rem];
+	}
+
 	#view-mode button,
 	#comments > summary {
-		@apply px-1 py-1.5 text-[0.8125rem];
+		@apply min-h-11 px-1 text-[0.8125rem];
+	}
+
+	#review-layout {
+		@apply flex flex-wrap gap-x-1 gap-y-0;
+	}
+
+	#view-mode:not([hidden]) {
+		@apply contents;
+	}
+
+	#viewer-comments {
+		@apply ms-auto;
 	}
 
 	#comment-targets {
-		@apply grid grow grid-cols-2;
+		@apply order-1 basis-full justify-between gap-0;
 	}
 
-	#select-passage {
-		@apply w-auto;
+	#review-layout:where(:not(:has(:is(#pin-choice, #quote-choice):not([hidden])))) > :not(#view-mode, #viewer-comments) {
+		@apply order-3 mt-2 basis-full;
+	}
+
+	#viewer-comments:has(section:not([hidden]), #comments[open], #comment-status:not(:empty), > button:not([hidden])) {
+		@apply order-2 mt-2 basis-full;
 	}
 }
 
-@media (max-width: 22rem) {
-	#viewer-comments {
-		@apply col-span-full row-start-2;
-	}
-
-	#view-mode {
-		@apply col-span-full;
-	}
+#viewer-comments h2 {
+	@apply m-0 text-[1.125rem] font-[650];
 }
 
 #viewer-comments section,
-#comments[open] {
-	@apply mb-2 rounded-[0.625rem] border border-solid border-divider p-3;
+#comment-status:not(:empty) {
+	@apply mb-3 border-0 border-b border-solid border-divider pb-3;
 }
 
-#viewer-comments h2,
-#review-pairing p {
-	@apply mt-0;
+#comment-status:not(:empty) {
+	@apply mt-0 text-[0.875rem] font-[550];
+}
+
+#review-pairing p,
+#comment-heading + p {
+	@apply my-2 text-[0.875rem] text-muted;
+}
+
+#pairing-code {
+	@apply my-4 block rounded-[0.625rem] bg-surface py-3 text-center text-[1.75rem] font-[600] tracking-[0.125em] select-all;
+}
+
+#pairing-help p:first-of-type {
+	@apply text-[color:var(--source-fg)];
+}
+
+#pairing-help kbd {
+	font: inherit;
+	font-weight: 650;
+}
+
+.pairing-actions,
+.composer-actions {
+	@apply flex flex-wrap items-center justify-between gap-2;
+}
+
+.pairing-actions {
+	@apply mt-4;
+}
+
+#comment-label,
+#review-pairing:not([hidden])
+	~ #comment-composer:has(textarea:disabled)
+	:is(#comment-heading, #comment-heading + p, textarea, button:disabled) {
+	@apply sr-only;
+}
+
+#review-pairing:not([hidden]) ~ #comment-composer:has(textarea:disabled) {
+	@apply m-0 border-0 p-0;
+}
+
+#comment-composer #comment-target {
+	@apply box-border max-h-[min(18dvh,10rem)] overflow-auto rounded-e-[0.5rem] border-0 border-s-2 border-solid border-accent bg-surface px-3 py-2 text-[0.875rem] whitespace-pre-wrap;
+}
+
+#comment-target strong {
+	@apply text-accent;
+}
+
+#comment-form {
+	@apply grid grid-cols-[minmax(0,1fr)_auto] items-center;
+}
+
+#comment-form > :not(#discard-draft),
+#draft-feedback > :not(#draft-status) {
+	@apply col-span-full;
+}
+
+#draft-feedback {
+	@apply contents;
+}
+
+#draft-feedback #draft-status {
+	@apply col-start-1 my-1 text-[0.8125rem] text-muted;
+}
+
+#draft-feedback #draft-status:empty {
+	@apply m-0;
+}
+
+#discard-draft {
+	@apply col-start-2 row-start-2 border-transparent bg-transparent px-1 text-[0.8125rem] text-muted;
+}
+
+#discard-draft:enabled:hover,
+#close-review:enabled:hover {
+	@apply underline underline-offset-2;
+}
+
+#viewer-comments:has(#close-review:not([hidden])) #comments > summary {
+	@apply border-transparent bg-transparent ps-1 text-[0.9375rem] font-[650];
+}
+
+#close-review {
+	@apply ms-auto border-transparent bg-transparent pe-1 text-[0.875rem] text-muted;
+}
+
+#viewer-comments:not([hidden]) {
+	@apply flex flex-wrap items-center;
+}
+
+#viewer-comments section,
+#comment-status:not(:empty),
+#comments[open] {
+	@apply min-w-0 basis-full;
 }
 
 :is(#send-comments, #comment-replies),
 #revise-comment {
-	@apply box-border w-[min(30rem,90vw)] rounded-[0.75rem] border border-solid border-divider bg-surface p-5 text-inherit;
+	@apply box-border w-[min(32rem,94vw)] rounded-[1rem] border border-solid border-divider bg-surface p-5 text-inherit;
 }
 
 :is(#send-comments, #comment-replies)::backdrop,
 #revise-comment::backdrop {
-	background: color-mix(in srgb, var(--source-fg) 35%, transparent);
+	background: color-mix(in srgb, light-dark(var(--source-fg), var(--source-bg)) 60%, transparent);
 }
 
 #comment-replies blockquote,
@@ -105,9 +276,27 @@
 	@apply flex flex-wrap justify-end gap-2;
 }
 
+#continue-review,
+#ask-comment,
 #confirm-ask:enabled,
 #confirm-revision:enabled {
 	@apply border-accent bg-accent text-surface;
+}
+
+#cancel-send {
+	@apply me-auto;
+}
+
+#send-status bdi {
+	@apply font-[650] text-[color:var(--source-fg)];
+}
+
+#send-status .send-guidance {
+	@apply mt-3 block;
+}
+
+:is(#send-comments, #comment-replies) ol:not([hidden]):has(li:only-child) {
+	@apply list-none ps-3;
 }
 
 #reply-status,
@@ -145,11 +334,15 @@
 }
 
 #send-comments li blockquote {
-	@apply mx-0 my-2 border-s-2 border-solid border-accent bg-surface px-3 py-2;
+	@apply mx-0 my-2 border-0 border-s-2 border-solid border-accent bg-surface px-3 py-2;
+}
+
+#submitted-annotations li > p {
+	@apply m-0;
 }
 
 #submitted-annotations input[type="checkbox"] {
-	@apply absolute start-0.5 top-0.5 m-0 size-5 cursor-pointer accent-accent;
+	@apply absolute start-3 top-3 m-0 size-5 cursor-pointer accent-accent;
 }
 
 #submitted-annotations .feedback-status {
@@ -157,7 +350,7 @@
 }
 
 .comment-actions {
-	@apply inline-flex flex-wrap items-center gap-1 ps-2 align-middle;
+	@apply mt-2 flex flex-wrap items-center gap-1;
 }
 
 #submitted-annotations .comment-actions button {
@@ -172,12 +365,29 @@
 
 #revision-text:not([hidden]),
 #comment-form textarea {
-	@apply my-2 block box-border w-full resize-y rounded-[0.375rem] border border-solid border-control bg-surface p-2 text-inherit;
+	@apply my-2 block box-border w-full resize-y rounded-[0.625rem] border border-solid border-divider bg-surface p-3 text-inherit;
 	font: inherit;
 }
 
-#draft-status {
-	@apply my-2 min-h-[1lh] text-[0.875rem];
+#comment-form textarea {
+	@apply mb-1 text-[1rem];
+}
+
+#comment-form textarea:focus,
+#revision-text:focus {
+	@apply outline-2 outline-offset-0 outline-solid outline-accent;
+}
+
+#comment-form textarea::placeholder {
+	@apply text-muted;
+}
+
+.composer-actions {
+	@apply mt-1;
+}
+
+#ask-comment {
+	@apply min-w-[6.5rem];
 }
 
 #earlier-draft,
@@ -205,8 +415,20 @@
 	color: GrayText;
 }
 
+#submitted-annotations {
+	@apply my-3 list-none p-0;
+}
+
 #submitted-annotations li {
-	@apply my-2;
+	@apply my-2 rounded-[0.625rem] bg-surface p-3;
+}
+
+#submitted-annotations li:has(input[type="checkbox"]:checked) {
+	@apply outline-2 outline-solid outline-accent;
+}
+
+#submitted-annotations .comment-actions .ask-private {
+	@apply ms-auto px-3 text-accent;
 }
 
 #comments li[data-marker-group] {
@@ -215,20 +437,42 @@
 }
 
 #submitted-annotations li:has(input[type="checkbox"]) {
-	@apply relative ps-8;
+	@apply relative ps-10;
 }
 
-@media (min-width: 70rem) {
-	#review-layout:has(#comment-composer:not([hidden]), #comments[open], #review-pairing:not([hidden])) {
-		@apply grid-cols-[minmax(0,1fr)_minmax(18rem,26rem)] gap-x-4;
+@media (width < 60rem) {
+	#viewer-comments:has(#comments[open]) {
+		@apply max-h-[max(16rem,50dvh)] overflow-auto;
+	}
+}
+
+@media (min-width: 60rem) {
+	#review-layout:has(
+		#comment-composer:not([hidden]),
+		#comments[open],
+		#close-review:not([hidden]),
+		#viewer-comments[data-delivery]
+	) {
+		@apply grid-cols-[minmax(0,1fr)_min(36vw,23.5rem)] gap-x-4;
 	}
 
-	#review-layout:has(#comment-composer:not([hidden]), #comments[open], #review-pairing:not([hidden])) #viewer-comments {
-		@apply col-start-2 col-end-3 row-span-2 row-start-1 overflow-auto p-1;
+	#review-layout:has(
+			#comment-composer:not([hidden]),
+			#comments[open],
+			#close-review:not([hidden]),
+			#viewer-comments[data-delivery]
+		)
+		#viewer-comments {
+		@apply col-start-2 col-end-3 row-span-2 row-start-1 w-full overflow-auto;
 		max-height: max(12rem, 100dvh - 4.25rem);
 	}
 
-	#review-layout:has(#comment-composer:not([hidden]), #comments[open], #review-pairing:not([hidden]))
+	#review-layout:has(
+			#comment-composer:not([hidden]),
+			#comments[open],
+			#close-review:not([hidden]),
+			#viewer-comments[data-delivery]
+		)
 		:is(#rendition-panel, #source-panel) {
 		@apply col-start-1 col-end-2 row-start-2;
 	}
@@ -250,7 +494,7 @@ main:has(:is(#pin-choice, #quote-choice):not([hidden])) > :not(#review-layout),
 }
 
 #review-layout:has(:is(#pin-choice, #quote-choice):not([hidden])) {
-	@apply flex min-h-0 flex-1 flex-col items-stretch gap-2 pt-0;
+	@apply flex min-h-0 flex-1 flex-col flex-nowrap items-stretch gap-2 pt-0;
 }
 
 #review-layout:has(:is(#pin-choice, #quote-choice):not([hidden])) :is(#rendition-panel, #rendition-viewport) {
@@ -331,7 +575,6 @@ main:has(:is(#pin-choice, #quote-choice):not([hidden])) > :not(#review-layout),
 #comment-selection:enabled:hover {
 	@apply bg-surface text-accent;
 }
-#comment-target[data-quote],
 #submitted-annotations blockquote,
 #earlier-pins blockquote {
 	@apply mx-0 my-2 max-h-[10rem] overflow-auto border-s-2 border-solid border-accent bg-subtle px-3 py-2 whitespace-pre-wrap;
@@ -341,31 +584,40 @@ main:has(:is(#pin-choice, #quote-choice):not([hidden])) > :not(#review-layout),
 }
 
 @media (max-width: 48rem) {
-	#comment-composer {
-		@apply bg-subtle;
-	}
-
 	#comment-heading {
-		@apply mb-0 text-[1rem];
+		@apply text-[1rem];
 	}
 
 	#comment-heading + p {
-		@apply my-1 max-h-[3em] overflow-auto text-[0.875rem] text-muted;
-	}
-
-	#comment-composer #comment-target {
-		@apply box-border max-h-[18dvh] overflow-auto bg-surface px-2 py-1 whitespace-pre-wrap;
+		@apply my-1 max-h-[3em] overflow-auto;
 	}
 
 	#comment-form textarea {
-		@apply my-1 h-[clamp(4rem,18dvh,8rem)];
+		@apply my-1 h-[clamp(4rem,16dvh,7rem)];
 	}
 
-	#draft-status {
-		@apply my-1;
+	#viewer-comments button,
+	#comments > summary {
+		@apply min-h-11;
 	}
 
-	#add-comment:enabled {
-		@apply border-accent bg-accent text-surface;
+	#send-comments {
+		@apply p-4;
+	}
+
+	#send-comments button {
+		@apply px-2;
+	}
+}
+
+@media (max-width: 48rem) and (min-height: 39rem) {
+	#review-layout:has(#close-review:not([hidden]), #viewer-comments[data-delivery]) #viewer-comments {
+		@apply order-4 row-start-3 w-full max-w-none;
+	}
+
+	#review-layout:where(:has(#close-review:not([hidden]), #viewer-comments[data-delivery]))
+		:where(#rendition-panel)
+		iframe {
+		height: clamp(12rem, 100dvh - 35rem, 50dvh);
 	}
 }

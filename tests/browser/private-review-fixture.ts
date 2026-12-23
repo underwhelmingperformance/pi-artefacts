@@ -119,12 +119,12 @@ export async function pairPreview(
 	}
 	terminal.send("\r");
 	expect(await paired).toBe(true);
-	await page.getByRole("button", { name: "Continue review", exact: true }).click();
+	await page.getByRole("button", { name: "Continue in this tab", exact: true }).click();
 }
 
 export async function closeReview(page: Readonly<Pick<Page, "locator" | "getByRole">>): Promise<void> {
-	await page.getByRole("button", { name: "Close review" }).click();
-	await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+	await page.getByRole("button", { name: "Disconnect comments" }).click();
+	await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 }
 
 type CommentRequest = Readonly<Pick<Request, "method" | "url" | "postData">>;

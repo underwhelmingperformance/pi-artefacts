@@ -522,12 +522,13 @@ export class RenditionTargets {
 				contexts.set(value, context);
 			}
 			const available = context?.text ?? fallback;
+			const description = available.length > 64 ? `${available.slice(0, 63).toWellFormed()}…` : available;
 			const scope = this.#scope(source, headingContext.get(source), evidenceFor);
 			targets.set(nodeId, {
 				structure,
 				...(images === undefined ? {} : { images }),
 				...(scope === undefined ? {} : { scope }),
-				label: available.length > 64 ? `${available.slice(0, 63).toWellFormed()}…` : available,
+				label: element.tagName === "img" && context?.text !== undefined ? `Image · ${description}` : description,
 				...this.#idEvidence(id),
 				...(context === undefined ? {} : { context }),
 			});

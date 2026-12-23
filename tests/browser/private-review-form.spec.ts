@@ -67,7 +67,7 @@ test("copies only the current pairing code and unlocks the confirmed tab", async
 	await other.getByRole("button", { name: "Whole artefact" }).click();
 	await expect(other.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
 	await page.getByRole("button", { name: "Whole artefact" }).click();
-	const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+	const editor = page.getByRole("textbox", { name: "Comment on the page" });
 	await expect(editor).toBeDisabled();
 	const copy = page.getByRole("button", { name: "Copy code" });
 	await expect(copy).toBeVisible();
@@ -76,7 +76,7 @@ test("copies only the current pairing code and unlocks the confirmed tab", async
 	await expect(page.getByText("Could not copy. Type the code in Pi.")).toBeVisible();
 	await page.keyboard.press("Enter");
 	await page.keyboard.press("Tab");
-	await expect(page.getByRole("button", { name: "Continue review" })).toBeFocused();
+	await expect(page.getByRole("button", { name: "Continue in this tab" })).toBeFocused();
 	await expect(page.getByText("Code copied.")).toBeVisible();
 	const pasted = await page.locator("html").getAttribute("data-copied");
 	assert.ok(pasted !== null);
@@ -88,11 +88,11 @@ test("copies only the current pairing code and unlocks the confirmed tab", async
 	const paired = terminal.reply("paired");
 	terminal.command(pasted);
 	expect(await paired).toBe(true);
-	await other.getByRole("button", { name: "Continue review" }).click();
+	await other.getByRole("button", { name: "Continue in this tab" }).click();
 	await expect(other.locator("#comment-status")).toContainText("This pairing is no longer valid.");
-	await expect(other.getByRole("textbox", { name: "Whole-artefact comment" })).toBeDisabled();
+	await expect(other.getByRole("textbox", { name: "Comment on the page" })).toBeDisabled();
 	await expect(other.locator("#submitted-annotations")).toBeEmpty();
-	await page.getByRole("button", { name: "Continue review" }).click();
+	await page.getByRole("button", { name: "Continue in this tab" }).click();
 	await expect(copy).toBeHidden();
 	await expect(editor).toBeEditable();
 	await page.getByText("Comments", { exact: true }).click();
@@ -114,22 +114,20 @@ test("shares only confirmed comments with the paired Pi conversation", smoke, as
 	await select.check();
 	const send = page.getByRole("button", { name: "Share selected…" });
 	await send.click();
-	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+	const dialog = page.getByRole("dialog", { name: "Send to Pi?" });
 	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
 	await expect(dialog).toContainText("Comment 20");
 	await expect(dialog).toContainText("Private review · Version 1");
 	await expect(dialog).toContainText("Pi conversation · Harbour <review>");
 	await expect(dialog).not.toContainText("annotation_");
-	await expect(dialog).toContainText(
-		"Ask Pi shares these comments and their targets and requests a reply now. Send for later adds them to this branch without requesting a reply.",
-	);
+	await expect(dialog).toContainText("Ask Pi for a reply now, or send without requesting one.");
 	await expect(dialog.getByText("Whole artefact", { exact: true })).toBeVisible();
 	await expect(dialog).not.toContainText("Comment 19");
 	await page.keyboard.press("Escape");
 	await expect(dialog).toBeHidden();
 	expect(await transcript()).toBe(original);
 	await send.click();
-	await dialog.getByRole("button", { name: "Send for later", exact: true }).click();
+	await dialog.getByRole("button", { name: "Send only", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 	const saved = await transcript();
 	const appended = saved.slice(original.length).trim().split("\n");
@@ -142,7 +140,7 @@ test("shares only confirmed comments with the paired Pi conversation", smoke, as
 	await page.reload();
 	await page.getByText("Comments", { exact: true }).click();
 	await pairPreview(page, terminal);
-	const row = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem").first();
+	const row = page.getByRole("list", { name: "Saved comments" }).getByRole("listitem").first();
 	await expect(row).toContainText("Sent");
 	await expect(row.getByRole("button", { name: "Edit comment" })).toHaveCount(0);
 	const replies = row.getByRole("button", { name: "Replies" });
@@ -168,8 +166,8 @@ test("pages through literal Pi replies to a sent comment in newest-first order",
 	await pairPreview(page, terminal);
 	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
 	await page.getByRole("button", { name: "Share selected…" }).click();
-	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
-	await dialog.getByRole("button", { name: "Send for later", exact: true }).click();
+	const dialog = page.getByRole("dialog", { name: "Send to Pi?" });
+	await dialog.getByRole("button", { name: "Send only", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 	await comments.click();
 	await pairPreview(page, terminal);
@@ -210,7 +208,175 @@ test("pages through literal Pi replies to a sent comment in newest-first order",
 	await terminal.quit();
 });
 
-test("returns to reading after Add comment and lets the reader choose what to send", async ({ page }) => {
+test("previews just the new question and reuses the private comment after cancellation", smoke, async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-ask-"));
+	await using terminal = launchPi("regular", scratch.path, "comments");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await page.setViewportSize({ width: 1280, height: 800 });
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	const ask = page.locator("#comment-form").getByRole("button", { name: "Ask Pi…", exact: true });
+	await expect(ask).toBeHidden();
+	await pairPreview(page, terminal);
+	await expect(ask).toBeEnabled();
+	const transcript = () => readFile(join(scratch.path, "review.jsonl"), "utf8");
+	const original = await transcript();
+	const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+	const bounds = await frame.boundingBox();
+	assert.ok(bounds);
+	const question = "What explains the total?";
+	const editor = page.getByRole("textbox", { name: "Comment on the page" });
+	await editor.fill(question);
+	await ask.press("Enter");
+	const dialog = page.getByRole("dialog", { name: "Send to Pi?" });
+	await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+	await expect(dialog.getByRole("listitem")).toHaveText([`Whole artefact${question}`]);
+	await page.keyboard.press("Escape");
+	const notes = page.getByRole("list", { name: "Saved comments" });
+	const saved = notes.getByRole("listitem").filter({ hasText: question });
+	await expect(saved).toHaveText([`${question}Ask Pi…`]);
+	expect(await transcript()).toBe(original);
+	await notes.getByRole("checkbox", { name: "Select comment 2", exact: true }).check();
+	await saved.getByRole("button", { name: "Ask Pi…", exact: true }).click();
+	await expect(dialog.getByRole("listitem")).toHaveText([`Whole artefact${question}`]);
+	await dialog.getByRole("button", { name: "Send only", exact: true }).click();
+	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
+	expect(await frame.boundingBox()).toStrictEqual(bounds);
+	const updated = await transcript();
+	const appended = updated.slice(original.length);
+	expect(appended).toContain(question);
+	expect(appended).not.toContain("Comment 20");
+	await terminal.quit();
+});
+
+test("returns to the private note when the draft check fails before sending", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefact-draft-check-"));
+	await using terminal = launchPi("regular", scratch.path, "initial");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	const question = "Could you explain this?";
+	await page.getByRole("textbox", { name: "Comment on the page" }).fill(question);
+	await expect(page.locator("#draft-status")).toHaveText("Draft saved privately.");
+	await routeNextComment(page, "draft", (route) => route.abort());
+	await page.locator("#ask-comment").click();
+	const retry = page.getByRole("button", { name: "Retry draft" });
+	await expect(retry).toBeFocused();
+	await expect(page.getByRole("dialog")).toBeHidden();
+	await retry.click();
+	const saved = page.getByRole("list", { name: "Saved comments" }).getByRole("listitem").filter({ hasText: question });
+	await saved.getByRole("button", { name: "Ask Pi…" }).click();
+	await expect(page.getByRole("dialog").getByRole("listitem")).toHaveText([`Whole artefact${question}`]);
+	await page.keyboard.press("Escape");
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("leaves focus on Source if the reader moves away while Ask Pi saves a note", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-ask-focus-"));
+	await using terminal = launchPi("regular", scratch.path, "initial");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	await page.getByRole("textbox", { name: "Comment on the page" }).fill("Can you explain the formula?");
+	const source = page.getByRole("button", { name: "Exact source", exact: true });
+	await routeNextComment(page, "add", async (route) => {
+		const response = await route.fetch();
+		await source.focus();
+		await route.fulfill({ response });
+	});
+	await page.locator("#ask-comment").click();
+	await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
+	await expect(source).toBeFocused();
+	await expect(page.getByRole("dialog")).toBeHidden();
+	await closeReview(page);
+	await terminal.quit();
+});
+
+for (const change of ["deletion", "pending delivery"] as const) {
+	test(`checks the current comments when a private save predates ${change}`, async ({ page }) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-private-status-"));
+		await using terminal = launchPi("regular", scratch.path, "initial");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		await openPreview(page, terminal);
+		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+		await pairPreview(page, terminal);
+		await page.getByRole("textbox", { name: "Comment on the page" }).fill("Check the figure");
+		const save = page.getByRole("button", { name: "Keep private" });
+		await routeNextComment(page, "add", async (route) => {
+			await route.fetch();
+			await route.abort();
+		});
+		await save.click();
+		await expect(page.locator("#comment-status")).toContainText("Try saving again");
+		await routeNextComment(page, "add", async (route) => {
+			const response = await route.fetch();
+			const result: unknown = await response.json();
+			assert.ok(
+				typeof result === "object" && result !== null && "revision" in result && typeof result.revision === "number",
+			);
+			assert.ok("comments" in result && Array.isArray(result.comments));
+			const comments: readonly unknown[] = result.comments;
+			const [note] = comments;
+			assert.ok(typeof note === "object" && note !== null);
+			const feedback = { status: "pending", batchId: "batch_12345678-1234-4234-8234-123456789abc" };
+			const current =
+				change === "deletion" ? { revision: result.revision + 1, comments: [] } : { comments: [{ ...note, feedback }] };
+			const json = { ...result, ...current, addedAnnotationId: undefined };
+			await route.fulfill({ response, json });
+		});
+		await save.click();
+		await expect(page.locator("#comment-status")).toHaveText("Note saved. Open Comments to check its status.");
+		await expect(page.getByRole("dialog")).toBeHidden();
+		await closeReview(page);
+		await terminal.quit();
+	});
+}
+
+test("checks an inconsistent save before previewing and never retries an interrupted send", async ({ page }) => {
+	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-ask-retry-"));
+	await using terminal = launchPi("regular", scratch.path, "comments");
+	assert.ok(typeof (await terminal.reply("ready")) === "string");
+	await openPreview(page, terminal);
+	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
+	await pairPreview(page, terminal);
+	const question = "How is this calculated?";
+	const editor = page.getByRole("textbox", { name: "Comment on the page" });
+	await editor.fill(question);
+	await routeNextComment(page, "add", async (route) => {
+		const response = await route.fetch();
+		const result: unknown = await response.json();
+		assert.ok(typeof result === "object" && result !== null && "comments" in result && Array.isArray(result.comments));
+		const comments: readonly unknown[] = result.comments;
+		const [, other] = comments;
+		assert.ok(typeof other === "object" && other !== null && "annotationId" in other);
+		await route.fulfill({ response, json: { ...result, addedAnnotationId: other.annotationId } });
+	});
+	const ask = page.locator("#ask-comment");
+	await ask.click();
+	await expect(page.locator("#comment-status")).toContainText("Try saving again");
+	await expect(page.getByRole("dialog")).toBeHidden();
+	await expect(editor).toHaveValue(question);
+	await ask.click();
+	const dialog = page.getByRole("dialog", { name: "Send to Pi?" });
+	await expect(dialog.getByRole("listitem")).toHaveText([`Whole artefact${question}`]);
+	await routeNextComment(page, "ask", (route) => route.abort());
+	await dialog.getByRole("button", { name: "Ask Pi", exact: true }).click();
+	await expect(page.locator("#comment-status")).toHaveText(
+		"Could not confirm delivery. Reopen the artefact from Pi and reconnect in Comments. If you see Sent, Pi received your comment. Use Check delivery if available. Editable notes are still private.",
+	);
+	await expect(dialog).toBeHidden();
+	await page.getByText("Comments", { exact: true }).click();
+	await pairPreview(page, terminal);
+	const notes = page.getByRole("list", { name: "Saved comments" });
+	await expect(notes.getByRole("listitem").filter({ hasText: question })).toHaveText([`${question}Ask Pi…`]);
+	await closeReview(page);
+	await terminal.quit();
+});
+
+test("returns to reading after Keep private and lets the reader choose what to send", async ({ page }) => {
 	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-read-after-comment-"));
 	await using terminal = launchPi("regular", scratch.path, "initial");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
@@ -219,14 +385,14 @@ test("returns to reading after Add comment and lets the reader choose what to se
 	const whole = page.getByRole("button", { name: "Whole artefact", exact: true });
 	await whole.click();
 	await pairPreview(page, terminal);
-	const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+	const editor = page.getByRole("textbox", { name: "Comment on the page" });
 	await editor.fill("Tighten the conclusion");
 	await expect(page.locator("#draft-status")).toHaveText("Draft saved privately.");
 	await expect(editor).toBeEditable();
-	await page.getByRole("button", { name: "Add comment" }).press("Enter");
-	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+	await page.getByRole("button", { name: "Keep private" }).press("Enter");
+	await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
 	await expect(page.locator("#comment-composer")).toBeHidden();
-	const review = page.getByText("Review and send", { exact: true });
+	const review = page.getByText("Comments", { exact: true });
 	await expect(review).toBeFocused();
 	await expect(review).toBeInViewport({ ratio: 1 });
 	const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -253,10 +419,10 @@ test("sends a pin after reopening the editor on its element", async ({ page }) =
 	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 	const context = "<em>Original context</em> & details";
 	await addElementPin(page, preview, context, "Check this paragraph");
-	await page.getByRole("button", { name: "Pick element", exact: true }).click();
+	await page.getByRole("button", { name: "Point on page", exact: true }).click();
 	await expect(page.getByRole("status", { name: "Element picker" })).toContainText("Keyboard:");
 	await preview.getByText(context, { exact: true }).click();
-	const editor = page.getByRole("textbox", { name: "Element comment" });
+	const editor = page.getByRole("textbox", { name: "Comment on this detail" });
 	await expect(editor).toBeEditable();
 	await expect(editor).toHaveAccessibleDescription(/Original context/u);
 	const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
@@ -268,16 +434,16 @@ test("sends a pin after reopening the editor on its element", async ({ page }) =
 	await editor.fill("");
 	await expect(page.locator("#draft-status")).toContainText("The saved draft remains");
 	await send.click();
-	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+	const dialog = page.getByRole("dialog", { name: "Send to Pi?" });
 	const pin = dialog.getByRole("listitem");
 	await expect(pin.getByText("Check this paragraph", { exact: true })).toBeVisible();
 	await expect(pin.locator("blockquote")).toHaveText(context);
-	await pin.getByText("Target details").press("Enter");
+	await pin.getByText("Location details").press("Enter");
 	await expect(pin).toContainText("Element ID example<id>");
 	await expect(pin).not.toContainText(/Node ID|Comment ID|annotation_|[a-f0-9]{64}/u);
 	await expect(dialog).toContainText(/Pi conversation · Started \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC/u);
 	await expect(pin).toContainText(/Relative position x [\d.]+, y [\d.]+/u);
-	await dialog.getByRole("button", { name: "Send for later", exact: true }).click();
+	await dialog.getByRole("button", { name: "Send only", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 	await terminal.quit();
 });
@@ -290,7 +456,7 @@ test("shows the selected passage and offset before sharing a text comment", asyn
 	await page.getByText("Comments", { exact: true }).click();
 	await pairPreview(page, terminal);
 	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
-	await expect(page.getByRole("button", { name: "Pick element", exact: true })).toBeEnabled();
+	await expect(page.getByRole("button", { name: "Point on page", exact: true })).toBeEnabled();
 	await preview.getByRole("heading", { name: "Demo report" }).evaluate((heading) => {
 		const text = heading.firstChild;
 		if (!text) {
@@ -299,14 +465,14 @@ test("shows the selected passage and offset before sharing a text comment", asyn
 		document.getSelection()?.setBaseAndExtent(text, 5, text, 11);
 	});
 	await page.getByRole("button", { name: "Comment on selection" }).click();
-	await page.getByRole("textbox", { name: "Text comment" }).fill("Use a more specific title");
-	await submitComment(page, page.getByRole("button", { name: "Add comment" }), "Use a more specific title");
+	await page.getByRole("textbox", { name: "Comment on this text" }).fill("Use a more specific title");
+	await submitComment(page, page.getByRole("button", { name: "Keep private" }), "Use a more specific title");
 	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
 	await page.getByRole("button", { name: "Share selected…" }).press("Enter");
-	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+	const dialog = page.getByRole("dialog", { name: "Send to Pi?" });
 	await expect(dialog.locator("blockquote")).toHaveText("report");
 	await expect(dialog.getByText("Use a more specific title", { exact: true })).toBeVisible();
-	await dialog.getByText("Target details").press("Enter");
+	await dialog.getByText("Location details").press("Enter");
 	await expect(dialog).toContainText("Start offset 5");
 	await page.keyboard.press("Escape");
 	await closeReview(page);
@@ -322,7 +488,7 @@ test("returns missing comments to private editing and requires a new selection a
 	await openPreview(page, terminal);
 	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 	await pairPreview(page, terminal);
-	await expect(page.getByRole("textbox", { name: "Whole-artefact comment" })).toBeEditable();
+	await expect(page.getByRole("textbox", { name: "Comment on the page" })).toBeEditable();
 	const transcript = () => readFile(join(scratch.path, "review.jsonl"), "utf8");
 	const original = await transcript();
 	await routeNextComment(page, "read", async (route) => {
@@ -347,7 +513,7 @@ test("returns missing comments to private editing and requires a new selection a
 	);
 	await check.press("Enter");
 	await expect(page.locator("#comment-status")).toContainText("private again");
-	const first = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem").first();
+	const first = page.getByRole("list", { name: "Saved comments" }).getByRole("listitem").first();
 	await expect(first.getByRole("button", { name: "Edit comment" })).toBeEnabled();
 	await expect(page.getByRole("dialog")).toHaveCount(0);
 	await expect(other).not.toBeChecked();
@@ -355,10 +521,10 @@ test("returns missing comments to private editing and requires a new selection a
 	expect(await transcript()).toBe(original);
 	await first.getByRole("checkbox").check();
 	await send.click();
-	const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+	const dialog = page.getByRole("dialog", { name: "Send to Pi?" });
 	await expect(dialog).toContainText("Comment 20");
 	await expect(dialog).not.toContainText("Comment 19");
-	await dialog.getByRole("button", { name: "Send for later", exact: true }).click();
+	await dialog.getByRole("button", { name: "Send only", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 	await terminal.quit();
 });
@@ -370,18 +536,18 @@ test("edits and deletes an unsent comment without replacing a separate draft", s
 	await openPreview(page, terminal);
 	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 	await pairPreview(page, terminal);
-	const draft = page.getByRole("textbox", { name: "Whole-artefact comment" });
+	const draft = page.getByRole("textbox", { name: "Comment on the page" });
 	await draft.fill("Original");
-	await submitComment(page, page.getByRole("button", { name: "Add comment" }), "Original");
-	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+	await submitComment(page, page.getByRole("button", { name: "Keep private" }), "Original");
+	await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
 	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 	await draft.fill("Keep my draft");
 	await Promise.all([
 		page.waitForResponse((response) => isCommentAction(response.request(), "read")),
-		page.getByText("Review and send", { exact: true }).click(),
+		page.getByText("Comments", { exact: true }).click(),
 	]);
-	const row = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
-	await expect(row).toHaveText(["Original"]);
+	const row = page.getByRole("list", { name: "Saved comments" }).getByRole("listitem");
+	await expect(row).toHaveText(["OriginalAsk Pi…"]);
 	const edit = row.getByRole("button", { name: "Edit comment" });
 	await expect(edit).toBeEnabled();
 	await edit.focus();
@@ -402,7 +568,7 @@ test("edits and deletes an unsent comment without replacing a separate draft", s
 	await expect(editor).toHaveValue("Revised");
 	await dialog.getByRole("button", { name: "Retry save" }).focus();
 	await page.keyboard.down("Enter");
-	await expect(row).toHaveText(["Revised"]);
+	await expect(row).toHaveText(["RevisedAsk Pi…"]);
 	await expect(edit).toBeFocused();
 	await page.keyboard.down("Enter");
 	await page.keyboard.up("Enter");
@@ -415,7 +581,7 @@ test("edits and deletes an unsent comment without replacing a separate draft", s
 	await expect(remove).toBeFocused();
 	await remove.click();
 	await dialog.getByRole("button", { name: "Delete comment" }).click();
-	await expect(page.getByText("No comments submitted.")).toBeVisible();
+	await expect(page.getByText("No comments yet.")).toBeVisible();
 	await expect(draft).toHaveValue("Keep my draft");
 	await closeReview(page);
 	await terminal.quit();
@@ -428,7 +594,7 @@ test("corrects a rejected edit and checks its receipt when the page changes afte
 	await openPreview(page, terminal);
 	await page.getByText("Comments", { exact: true }).click();
 	await pairPreview(page, terminal);
-	const row = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem").first();
+	const row = page.getByRole("list", { name: "Saved comments" }).getByRole("listitem").first();
 	await row.getByRole("button", { name: "Edit comment" }).click();
 	const dialog = page.getByRole("dialog");
 	const editor = dialog.getByRole("textbox");
@@ -446,7 +612,7 @@ test("corrects a rejected edit and checks its receipt when the page changes afte
 	});
 	await save.click();
 	await dialog.getByRole("button", { name: "Retry save" }).click();
-	await expect(row).toHaveText("two words");
+	await expect(row).toHaveText("two wordsAsk Pi…");
 	await closeReview(page);
 	await terminal.quit();
 });
@@ -481,9 +647,9 @@ test("keeps an unconfirmed edit available to copy after Stop waiting", async ({ 
 		await expect(editor).toHaveValue("Keep this until I know what happened");
 		await expect(editor).toHaveJSProperty("readOnly", true);
 		await expect(dialog.getByRole("button", { name: "Retry save" })).toBeEnabled();
-		await dialog.getByRole("button", { name: "Close review" }).click();
+		await dialog.getByRole("button", { name: "Disconnect comments" }).click();
 		await expect(dialog).toBeHidden();
-		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 	} finally {
 		release.resolve();
 	}
@@ -516,7 +682,7 @@ test("blocks changes until a stale comment page has refreshed", async ({ page })
 	await expect(edit).toBeDisabled();
 	await expect(page.getByRole("button", { name: "Delete comment" }).first()).toBeDisabled();
 	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
-	await expect(page.getByRole("button", { name: "Add comment" })).toBeDisabled();
+	await expect(page.getByRole("button", { name: "Keep private" })).toBeDisabled();
 	await page.getByRole("button", { name: "Refresh comments" }).click();
 	await expect(edit).toBeEnabled();
 	await closeReview(page);
@@ -569,10 +735,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await request(page);
 		terminal.send("\r");
 		await compare(page);
-		const proceed = page.getByRole("button", { name: "Continue review" });
+		const proceed = page.getByRole("button", { name: "Continue in this tab" });
 		await proceed.click();
 		await expect(page.locator("#comment-status")).toHaveText("Confirm the pairing code in Pi, then continue.");
-		const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+		const editor = page.getByRole("textbox", { name: "Comment on the page" });
 		await expect(editor).toBeDisabled();
 		await expect(page.locator("#submitted-annotations")).toBeEmpty();
 		terminal.send("\r");
@@ -581,7 +747,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(editor).toBeEditable();
 		await page.getByText("Comments", { exact: true }).click();
 		await expect(page.locator("#submitted-annotations")).toContainText("Comment 20");
-		await other.getByRole("button", { name: "Continue review" }).click();
+		await other.getByRole("button", { name: "Continue in this tab" }).click();
 		await expect(other.locator("#comment-status")).toContainText("This pairing is no longer valid.");
 		await expect(other.locator("#submitted-annotations")).toBeEmpty();
 		await closeReview(page);
@@ -595,7 +761,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "pin-layout");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		const first = page
 			.getByTitle("Limited source-derived preview", { exact: true })
 			.contentFrame()
@@ -605,27 +771,27 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await pick.click();
 		await expect(first).toBeFocused();
 		await page.keyboard.press("Enter");
-		const pinEditor = page.getByRole("textbox", { name: "Element comment" });
+		const pinEditor = page.getByRole("textbox", { name: "Comment on this detail" });
 		await expect(pinEditor).toHaveAccessibleDescription(/First target/u);
 		const draft = "Keep this draft as a whole-artefact comment";
 		await pinEditor.fill(draft);
 		await closeReview(page);
 		await expect(pinEditor).toHaveValue(draft);
-		await expect(pinEditor).toHaveAccessibleDescription(/choose Pick element again/u);
+		await expect(pinEditor).toHaveAccessibleDescription(/choose Point on page again/u);
 
 		const whole = page.getByRole("button", { name: "Whole artefact", exact: true });
 		await whole.click();
 		await expect(page.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
 		await expect(pinEditor).toHaveValue(draft);
 		await expect(pinEditor).toHaveJSProperty("readOnly", true);
-		await expect(page.getByRole("button", { name: "Add comment" })).toBeDisabled();
+		await expect(page.getByRole("button", { name: "Keep private" })).toBeDisabled();
 		await pairPreview(page, terminal);
 		await expect(pinEditor).toHaveAccessibleDescription(/First target/u);
 		await whole.click();
 		const composer = page.getByRole("region", { name: "Whole artefact" });
 		await expect(composer).toBeVisible();
-		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
-		const add = composer.getByRole("button", { name: "Add comment" });
+		const editor = composer.getByRole("textbox", { name: "Comment on the page" });
+		const add = composer.getByRole("button", { name: "Keep private" });
 		await expect(editor).toBeEditable();
 		await expect(editor).toHaveValue(draft);
 		await expect(add).toBeEnabled();
@@ -634,10 +800,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const request = await submitted;
 		const body = new URLSearchParams(request.postData() ?? "");
 		expect([body.get("action"), body.get("comment"), body.has("pin")]).toStrictEqual(["add", draft, false]);
-		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-		await page.getByText("Review and send", { exact: true }).click();
-		const comments = page.getByRole("list", { name: "Submitted annotations" });
-		await expect(comments.getByRole("listitem")).toHaveText([draft]);
+		await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
+		await page.getByText("Comments", { exact: true }).click();
+		const comments = page.getByRole("list", { name: "Saved comments" });
+		await expect(comments.getByRole("listitem")).toHaveText([`${draft}Ask Pi…`]);
 		await closeReview(page);
 		await terminal.quit();
 	});
@@ -664,18 +830,18 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await openPreview(page, terminal);
 			await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 			await pairPreview(page, terminal);
-			const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
-			const add = page.getByRole("button", { name: "Add comment" });
+			const editor = page.getByRole("textbox", { name: "Comment on the page" });
+			const add = page.getByRole("button", { name: "Keep private" });
 			await editor.fill("Comment 21");
 			await submitComment(page, add, "Comment 21");
 			await expect(page.locator("#comment-composer")).toBeHidden();
-			await page.getByText("Review and send", { exact: true }).click();
+			await page.getByText("Comments", { exact: true }).click();
 			const older = page.getByRole("button", { name: "Older comments" });
-			const items = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
+			const items = page.getByRole("list", { name: "Saved comments" }).getByRole("listitem");
 			await older.click();
-			const middle = Array.from({ length: 10 }, (_, index) => `Comment ${11 - index}`);
+			const middle = Array.from({ length: 10 }, (_, index) => `Comment ${11 - index}Ask Pi…`);
 			await expect(items).toHaveText(middle);
-			const pick = page.getByRole("button", { name: "Pick element", exact: true });
+			const pick = page.getByRole("button", { name: "Point on page", exact: true });
 			const heading = page
 				.getByTitle("Limited source-derived preview", { exact: true })
 				.contentFrame()
@@ -683,10 +849,12 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await pick.click();
 			await expect(heading).toBeFocused();
 			await page.keyboard.press("Enter");
-			await expect(page.getByRole("textbox", { name: "Element comment" })).toHaveAccessibleDescription(/Demo report/u);
+			await expect(page.getByRole("textbox", { name: "Comment on this detail" })).toHaveAccessibleDescription(
+				/Demo report/u,
+			);
 			await expect(items).toHaveText(middle);
 			await older.click();
-			await expect(items).toHaveText(["Comment 1"]);
+			await expect(items).toHaveText(["Comment 1Ask Pi…"]);
 			await expect(older).toBeHidden();
 			await closeReview(page);
 			await terminal.quit();
@@ -698,11 +866,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "pin-layout");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 		const first = preview.getByRole("heading", { name: "First target", exact: true });
 		const disclosure = preview.getByText("Disclosure", { exact: true });
-		const editor = page.getByRole("textbox", { name: "Element comment" });
+		const editor = page.getByRole("textbox", { name: "Comment on this detail" });
 		await pick.click();
 		await pairPreview(page, terminal);
 		await pick.click();
@@ -730,7 +898,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(editor).toHaveAccessibleDescription(/Disclosure/u);
 		await expect(editor).toHaveValue("Use the newly selected target");
 		await expect(editor).toBeFocused();
-		await page.getByRole("button", { name: "Add comment" }).click();
+		await page.getByRole("button", { name: "Keep private" }).click();
 		await expect(page.getByRole("button", { name: "Locate Disclosure" })).toBeVisible();
 		await closeReview(page);
 		await terminal.quit();
@@ -744,14 +912,14 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "initial");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const root = page.locator("html");
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
 		const heading = frame.contentFrame().getByRole("heading", { name: "Demo report" });
-		const editor = page.getByRole("textbox", { name: "Element comment" });
-		const add = page.getByRole("button", { name: "Add comment" });
+		const editor = page.getByRole("textbox", { name: "Comment on this detail" });
+		const add = page.getByRole("button", { name: "Keep private" });
 		const status = page.locator("#comment-status");
 		const select = async () => {
 			await pick.click();
@@ -773,7 +941,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await editor.fill("Keep this private draft");
 		await reload();
 		await expect.soft(add).toBeDisabled();
-		await expect.soft(editor).toHaveAccessibleDescription(/choose Pick element again/u);
+		await expect.soft(editor).toHaveAccessibleDescription(/choose Point on page again/u);
 		await expect(editor).toHaveValue("Keep this private draft");
 		await root.evaluate(() => dispatchEvent(new Event("release-rendition-load")));
 		await select();
@@ -795,12 +963,12 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		} finally {
 			release.resolve();
 		}
-		await expect(status).toContainText("Retry Add comment to check the same submission.");
+		await expect(status).toContainText("Try saving again to check the same submission.");
 		const replay = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await add.click();
 		const replayed = await replay;
 		expect(replayed.postData()).toBe(await addBody.promise);
-		await expect(status).toHaveText("Comment added locally");
+		await expect(status).toHaveText("Saved privately. Not sent to Pi.");
 		await root.evaluate(() => dispatchEvent(new Event("release-rendition-load")));
 		await closeReview(page);
 		await terminal.quit();
@@ -813,7 +981,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await openPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
 		await expect(frame.contentFrame().getByText("Plain preview", { exact: true })).toBeVisible();
-		await expect(page.getByRole("button", { name: "Pick element", exact: true })).toHaveCount(0);
+		await expect(page.getByRole("button", { name: "Point on page", exact: true })).toHaveCount(0);
 		await expect(frame).toHaveAttribute("sandbox", "allow-scripts");
 		await page.getByRole("button", { name: "Exact source", exact: true }).click();
 		const source = page.getByRole("region", { name: "Exact source", exact: true });
@@ -822,9 +990,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await page.getByRole("button", { name: "Whole artefact", exact: true }).press("Enter");
 		await pairPreview(page, terminal);
 		const composer = page.getByRole("region", { name: "Whole artefact" });
-		await composer.getByRole("textbox", { name: "Whole-artefact comment" }).fill("A whole-artefact note");
-		await composer.getByRole("button", { name: "Add comment" }).click();
-		await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
+		await composer.getByRole("textbox", { name: "Comment on the page" }).fill("A whole-artefact note");
+		await composer.getByRole("button", { name: "Keep private" }).click();
+		await expect(page.getByText("Saved privately. Not sent to Pi.", { exact: true })).toBeVisible();
 		await closeReview(page);
 		await terminal.quit();
 	});
@@ -834,16 +1002,16 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "initial");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await expect(pick).toBeEnabled();
 		await pick.press("Enter");
 		await pairPreview(page, terminal);
-		const status = page.getByText("Review paired. Choose Pick element in Preview to select a target.", { exact: true });
+		const status = page.getByText("Connected. Choose Point on page and select a detail.", { exact: true });
 		await expect(status).toBeFocused();
 		await expect(status).toBeInViewport();
 		await expect(pick).toBeEnabled();
 		await expect(pick).toHaveAttribute("aria-pressed", "false");
-		await expect(page.getByRole("region", { name: "Element pin" })).toBeHidden();
+		await expect(page.getByRole("region", { name: "Selected detail" })).toBeHidden();
 		await pick.press("Enter");
 		const target = page
 			.getByTitle("Limited source-derived preview", { exact: true })
@@ -871,7 +1039,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		} finally {
 			release.resolve();
 		}
-		await expect(page.getByRole("button", { name: "Continue review", exact: true })).toBeHidden();
+		await expect(page.getByRole("button", { name: "Continue in this tab", exact: true })).toBeHidden();
 		await expect(pick).toBeEnabled();
 		await expect(pick).toHaveAttribute("aria-pressed", "false");
 		await expect(status).toBeHidden();
@@ -887,7 +1055,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "initial");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		await expect(pick).toBeEnabled();
@@ -896,11 +1064,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const target = frame.contentFrame().getByRole("heading", { name: "Demo report" });
 		await expect(target).toBeFocused();
 		await page.keyboard.press("Enter");
-		const composer = page.getByRole("region", { name: "Element pin" });
+		const composer = page.getByRole("region", { name: "Selected detail" });
 		const comment = "Still readable after Close could not be verified";
 		await composer.getByRole("textbox").fill(comment);
-		await composer.getByRole("button", { name: "Add comment" }).click();
-		await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
+		await composer.getByRole("button", { name: "Keep private" }).click();
+		await expect(page.getByText("Saved privately. Not sent to Pi.", { exact: true })).toBeVisible();
 		await frame.scrollIntoViewIfNeeded();
 		const marker = page.getByRole("button", { name: /^Show comment on Demo report/u });
 		await expect(marker).toBeVisible();
@@ -924,9 +1092,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			},
 			2,
 		);
-		const close = page.getByRole("button", { name: "Close review" });
+		const close = page.getByRole("button", { name: "Disconnect comments" });
 		const status = page.locator("#comment-status");
-		const unavailable = "Could not confirm that Pi closed review. Retry Close review or dismiss review in this tab.";
+		const unavailable = "Pi didn’t confirm the disconnection. Try again or hide comments in this tab.";
 		await close.click();
 		await expect(status).toHaveText(unavailable);
 		await expect(item).toBeVisible();
@@ -937,8 +1105,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(status).toHaveText(unavailable);
 		expect(bodies).toHaveLength(2);
 		expect(bodies[1]).toBe(bodies[0]);
-		await page.getByRole("button", { name: "Dismiss review in this tab" }).click();
-		await expect(status).toHaveText("Review dismissed in this tab. Could not confirm that Pi closed review.");
+		await page.getByRole("button", { name: "Hide comments in this tab" }).click();
+		await expect(status).toHaveText("Comments hidden in this tab. Pi didn’t confirm the disconnection.");
 		await expect(item).toBeHidden();
 		await terminal.quit();
 	});
@@ -950,7 +1118,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await using terminal = launchPi(tuiMode, scratch.path, "initial");
 			assert.ok(typeof (await terminal.reply("ready")) === "string");
 			await openPreview(page, terminal);
-			const pick = page.getByRole("button", { name: "Pick element", exact: true });
+			const pick = page.getByRole("button", { name: "Point on page", exact: true });
 			await expect(pick).toBeVisible();
 			await pick.click();
 			await pairPreview(page, terminal);
@@ -981,14 +1149,14 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(summary).toHaveCSS("outline-style", "solid");
 			await page.keyboard.press("Enter");
 			await expect(breakdown).toBeHidden();
-			const composer = page.getByRole("region", { name: "Element pin" });
+			const composer = page.getByRole("region", { name: "Selected detail" });
 			await expect(composer).toContainText("Version 1");
 			await expect(composer).toContainText("Quarterly breakdown");
-			const text = composer.getByRole("textbox", { name: "Element comment" });
+			const text = composer.getByRole("textbox", { name: "Comment on this detail" });
 			await expect(text).toBeFocused();
 			await text.fill("A note about the breakdown");
-			const add = composer.getByRole("button", { name: "Add comment" });
-			const pickAgain = "In Preview, choose Pick element again before adding this comment.";
+			const add = composer.getByRole("button", { name: "Keep private" });
+			const pickAgain = "In Preview, choose Point on page again before adding this comment.";
 			await page.getByRole("button", { name: "Exact source", exact: true }).click();
 			await expect(add).toBeDisabled();
 			const modeSwitchTarget = await composer.textContent();
@@ -1014,7 +1182,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(breakdown).toBeHidden();
 			await expect(add).toBeEnabled();
 			await add.click();
-			await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
+			await expect(page.getByText("Saved privately. Not sent to Pi.", { exact: true })).toBeVisible();
 
 			await pick.click();
 			await expect(report).toHaveJSProperty("tabIndex", 0);
@@ -1043,10 +1211,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const { x, y } = position;
 			assert.ok(typeof x === "number" && typeof y === "number");
 			expect(y).toBeGreaterThan(0.9);
-			await expect(page.locator("#comment-status")).toContainText("Retry Add comment");
+			await expect(page.locator("#comment-status")).toContainText("Try saving again");
 			await page.getByRole("button", { name: "Exact source", exact: true }).click();
 			await expect(add).toBeDisabled();
-			const retry = "Element comments require Preview. Retry Add comment to check the same submission.";
+			const retry = "Open Preview to comment on this detail. Try saving again to check the same submission.";
 			await expect(page.locator("#comment-status")).toContainText(retry);
 			await expect(composer).toContainText("Long paragraph");
 			await expect(composer).not.toContainText(pickAgain);
@@ -1070,13 +1238,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			initialBody.delete("capability");
 			replayBody.delete("capability");
 			expect([...replayBody]).toStrictEqual([...initialBody]);
-			await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
-			await page.getByRole("button", { name: "Close review" }).click();
-			await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+			await expect(page.getByText("Saved privately. Not sent to Pi.", { exact: true })).toBeVisible();
+			await page.getByRole("button", { name: "Disconnect comments" }).click();
+			await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 			await openPreview(page, terminal);
 			await page.getByText("Comments", { exact: true }).click();
 			await pairPreview(page, terminal);
-			const comments = page.getByRole("list", { name: "Submitted annotations" });
+			const comments = page.getByRole("list", { name: "Saved comments" });
 			await expect(comments.getByRole("listitem")).toHaveCount(2);
 			const locate = comments.getByRole("button", { name: /^Locate Long paragraph/u });
 			const marker = page.getByRole("button", { name: /^Show comment on Long paragraph/u });
@@ -1119,8 +1287,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(pick).toBeHidden();
 			await expect(page.locator("#source code")).toContainText("<hr>");
 			await expect(locate).toBeHidden();
-			await page.getByRole("button", { name: "Close review" }).click();
-			await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+			await page.getByRole("button", { name: "Disconnect comments" }).click();
+			await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 			await terminal.quit();
 		});
 	});
@@ -1131,10 +1299,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
 		const whole = page.getByRole("button", { name: "Whole artefact", exact: true });
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		const composer = page.getByRole("region", { name: "Whole artefact" });
-		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
-		const add = composer.getByRole("button", { name: "Add comment" });
+		const editor = composer.getByRole("textbox", { name: "Comment on the page" });
+		const add = composer.getByRole("button", { name: "Keep private" });
 		const draft = "This is a whole-artefact draft";
 		await whole.click();
 		await pairPreview(page, terminal);
@@ -1213,15 +1381,15 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		} finally {
 			release.resolve();
 		}
-		await expect(page.locator("#comment-status")).toContainText("Retry Add comment");
+		await expect(page.locator("#comment-status")).toContainText("Try saving again");
 		expect.soft(await pick.isEnabled()).toBe(false);
 		const replay = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await add.click();
 		const request = await replay;
 		expect(request.postData()).toBe(await held.promise);
-		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-		await page.getByRole("button", { name: "Close review" }).click();
-		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
+		await page.getByRole("button", { name: "Disconnect comments" }).click();
+		await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		await terminal.quit();
 	});
 
@@ -1230,7 +1398,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "initial");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
@@ -1240,19 +1408,19 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(pick).toBeEnabled();
 		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 		const draft = "A note about the visible paragraph";
-		await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(draft);
+		await page.getByRole("textbox", { name: "Comment on the page" }).fill(draft);
 		await pick.click();
 		await expect(preview.getByRole("heading", { name: "Demo report" })).toHaveJSProperty("tabIndex", 0);
 		await paragraph.hover();
 		await expect(page.getByRole("status", { name: "Element picker" })).toHaveText(/Pointer: Retained paragraph text$/u);
 		await paragraph.click();
-		const composer = page.getByRole("region", { name: "Element pin" });
+		const composer = page.getByRole("region", { name: "Selected detail" });
 		await expect(composer).toContainText("Retained paragraph text");
 		await expect(composer).not.toContainText("Displaced key text");
 		await expect(composer).not.toContainText("Trailing paragraph text");
-		await expect(composer.getByRole("textbox", { name: "Element comment" })).toHaveValue(draft);
-		await page.getByRole("button", { name: "Close review" }).click();
-		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await expect(composer.getByRole("textbox", { name: "Comment on this detail" })).toHaveValue(draft);
+		await page.getByRole("button", { name: "Disconnect comments" }).click();
+		await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		await terminal.quit();
 	});
 
@@ -1274,7 +1442,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(frame).toHaveAttribute("sandbox", "allow-scripts");
 		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
 		const comments = page.locator("#comments > summary");
-		const submitted = page.getByRole("list", { name: "Submitted annotations" });
+		const submitted = page.getByRole("list", { name: "Saved comments" });
 		await expect(submitted).toBeHidden();
 		const requested = Promise.withResolvers<void>();
 		const proceed = Promise.withResolvers<void>();
@@ -1295,17 +1463,17 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(page.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
 		await expect(page.locator("#pairing-help")).toBeVisible();
 		await expect(source).toBeFocused();
-		const continueReview = page.getByRole("button", { name: "Continue review", exact: true });
+		const continueReview = page.getByRole("button", { name: "Continue in this tab", exact: true });
 		await routeNextComment(page, "pair", (route) =>
 			route.fulfill({ status: 409, json: { kind: "error", reason: "conflict" } }),
 		);
 		await continueReview.click();
-		await expect(page.locator("#comment-status")).toHaveText("Could not continue review. Retry Continue review.");
+		await expect(page.locator("#comment-status")).toHaveText("Couldn’t connect. Check the code in Pi and try again.");
 		await continueReview.click();
 		await expect(page.locator("#comment-status")).toHaveText("Confirm the pairing code in Pi, then continue.");
 		await failNextContinue(page, "read");
 		await pairPreview(page, terminal);
-		await expect(page.locator("#comment-status")).toHaveText("Could not continue review. Retry Continue review.");
+		await expect(page.locator("#comment-status")).toHaveText("Couldn’t connect. Check the code in Pi and try again.");
 		await expect(page.locator("#pairing-help")).toBeHidden();
 		await expect(continueReview).toHaveAccessibleDescription("");
 		await continueReview.click();
@@ -1314,9 +1482,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(composer).toContainText("Private review");
 		await expect(composer).toContainText(/Version 1\b/u);
 		const commentText = "<b>Local annotation</b> 🐿️";
-		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
+		const editor = composer.getByRole("textbox", { name: "Comment on the page" });
 		await editor.fill(commentText);
-		const add = composer.getByRole("button", { name: "Add comment" });
+		const add = composer.getByRole("button", { name: "Keep private" });
 		await routeNextComment(page, "add", (route) =>
 			route.fulfill({
 				status: 409,
@@ -1335,7 +1503,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		});
 		await add.click();
 		const firstSubmission = await submission;
-		await expect(page.locator("#comment-status")).toContainText("Retry Add comment to check the same submission.");
+		await expect(page.locator("#comment-status")).toContainText("Try saving again to check the same submission.");
 		await source.click();
 		const notes = page.getByRole("link", { name: "notes.txt", exact: true });
 		await page.route("**/source?*", (route) => route.abort(), { times: 1 });
@@ -1379,10 +1547,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		originalFields.delete("capability");
 		retriedFields.delete("capability");
 		expect([...retriedFields]).toStrictEqual([...originalFields]);
-		await expect(page.getByRole("status").filter({ hasText: "Comment added locally" })).toBeVisible();
+		await expect(page.getByRole("status").filter({ hasText: "Saved privately. Not sent to Pi." })).toBeVisible();
 		await expect(submitted).toBeHidden();
 		await comments.click();
-		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
+		await expect(submitted.getByRole("listitem")).toHaveText(`${commentText}Ask Pi…`);
 		await expect(submitted.locator("b")).toHaveCount(0);
 		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
 		expect(context.pages()).toStrictEqual([page]);
@@ -1408,25 +1576,25 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await comment.click();
 		await pairPreview(page, terminal);
 		const composer = page.getByRole("region", { name: "Whole artefact" });
-		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
-		const add = composer.getByRole("button", { name: "Add comment" });
+		const editor = composer.getByRole("textbox", { name: "Comment on the page" });
+		const add = composer.getByRole("button", { name: "Keep private" });
 		const commentText = "<b>Local annotation</b> 🐿️";
 		await editor.fill(commentText);
 		await submitComment(page, add, commentText);
 		await expect(page.locator("#comment-composer")).toBeHidden();
 		const comments = page.locator("#comments > summary");
-		const submitted = page.getByRole("list", { name: "Submitted annotations" });
+		const submitted = page.getByRole("list", { name: "Saved comments" });
 		await comments.click();
-		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
-		await page.getByRole("button", { name: "Close review" }).click();
-		await expect(page.getByRole("status").filter({ hasText: "Review closed." })).toBeVisible();
+		await expect(submitted.getByRole("listitem")).toHaveText(`${commentText}Ask Pi…`);
+		await page.getByRole("button", { name: "Disconnect comments" }).click();
+		await expect(page.getByRole("status").filter({ hasText: "Private comments disconnected." })).toBeVisible();
 		await comments.click();
 		await pairPreview(page, terminal);
-		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
+		await expect(submitted.getByRole("listitem")).toHaveText(`${commentText}Ask Pi…`);
 		await page.reload();
 		await comments.click();
 		await pairPreview(page, terminal);
-		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
+		await expect(submitted.getByRole("listitem")).toHaveText(`${commentText}Ask Pi…`);
 		await comment.click();
 		const unsaved = "Keep this text after review ends";
 		await editor.fill(unsaved);
@@ -1446,7 +1614,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await pairPreview(page, terminal);
 		await expect(editor).toHaveValue(unsaved);
 		await expect(warning).toBeVisible();
-		await expect(submitted.getByRole("listitem")).toHaveText(commentText);
+		await expect(submitted.getByRole("listitem")).toHaveText(`${commentText}Ask Pi…`);
 		await add.click();
 		await expect(add).toBeDisabled();
 		await expect(page.locator("#comment-status")).toHaveText(
@@ -1457,10 +1625,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(add).toBeEnabled();
 		await expect(editor).toBeEditable();
 		await expect(editor).toHaveValue(unsaved);
-		const close = page.getByRole("button", { name: "Close review" });
+		const close = page.getByRole("button", { name: "Disconnect comments" });
 		const status = page.locator("#comment-status");
 		await close.click();
-		await expect(status).toHaveText("Review closed.");
+		await expect(status).toHaveText("Private comments disconnected.");
 		await expect(editor).toBeVisible();
 		await expect(editor).toHaveValue(unsaved);
 		await expect(editor).toHaveJSProperty("readOnly", true);
@@ -1469,10 +1637,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(page.locator("#pairing-help")).toBeVisible();
 		await failNextContinue(page, "disconnect");
 		await pairPreview(page, terminal);
-		await expect(status).toHaveText("Could not continue review. Retry Continue review.");
+		await expect(status).toHaveText("Couldn’t connect. Check the code in Pi and try again.");
 		await expect(close).toBeVisible();
 		await close.click();
-		await expect(status).toHaveText("Review closed.");
+		await expect(status).toHaveText("Private comments disconnected.");
 		await expect(comment).toBeFocused();
 		await expect(frame.contentFrame().getByText("Authored content", { exact: true })).toBeVisible();
 
@@ -1507,9 +1675,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(stale.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
 		await failNextContinue(page, "disconnect");
 		await pairPreview(page, terminal);
-		await expect(page.locator("#comment-status")).toHaveText("Could not continue review. Retry Continue review.");
+		await expect(page.locator("#comment-status")).toHaveText("Couldn’t connect. Check the code in Pi and try again.");
 
-		await stale.getByRole("button", { name: "Continue review", exact: true }).click();
+		await stale.getByRole("button", { name: "Continue in this tab", exact: true }).click();
 		await expect(stale.locator("#comment-status")).toHaveText(
 			"This pairing is no longer valid. Choose Whole artefact to pair again.",
 		);
@@ -1524,16 +1692,16 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(second.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
 		const offeredCode = await second.locator("#pairing-code").textContent();
 		terminal.send("\u001B[19~");
-		await page.getByRole("button", { name: "Close review" }).click();
-		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await page.getByRole("button", { name: "Disconnect comments" }).click();
+		await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		await expect(page).toHaveURL(url);
 		await expect(page.getByTitle("Limited source-derived preview", { exact: true })).toBeVisible();
 
-		await second.getByRole("button", { name: "Continue review", exact: true }).click();
+		await second.getByRole("button", { name: "Continue in this tab", exact: true }).click();
 		await expect(second.locator("#comment-status")).toHaveText("Confirm the pairing code in Pi, then continue.");
 		await expect(second.locator("#pairing-code")).toHaveText(offeredCode ?? "");
 		await pairPreview(second, terminal);
-		await expect(second.getByRole("textbox", { name: "Whole-artefact comment" })).toBeEditable();
+		await expect(second.getByRole("textbox", { name: "Comment on the page" })).toBeEditable();
 		await routeNextComment(second, "read", (route) => route.abort());
 		const comments = second.getByText("Comments", { exact: true });
 		const status = second.locator("#comment-status");
@@ -1545,8 +1713,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const response = await read;
 		expect(response.ok()).toBe(true);
 		await expect(status).toBeEmpty();
-		await second.getByRole("button", { name: "Close review" }).click();
-		await expect(second.locator("#comment-status")).toHaveText("Review closed.");
+		await second.getByRole("button", { name: "Disconnect comments" }).click();
+		await expect(second.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		await second.close();
 		await terminal.quit();
 	});
@@ -1594,12 +1762,12 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		try {
 			await openComment.click();
 			await starting.promise;
-			const close = page.getByRole("button", { name: "Close review" });
+			const close = page.getByRole("button", { name: "Disconnect comments" });
 			await expect(close).toBeEnabled();
 			const cancelled = page.waitForEvent("requestfailed", (request) => isCommentAction(request, "start"));
 			await close.click();
 			await cancelled;
-			await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+			await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 			await expect(page).toHaveURL(url);
 			await expect(openComment).toBeFocused();
 		} finally {
@@ -1610,8 +1778,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await pairPreview(page, terminal);
 		const composer = page.getByRole("region", { name: "Whole artefact" });
 		await expect(composer).toContainText(/Version 1\b/u);
-		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
-		const add = composer.getByRole("button", { name: "Add comment" });
+		const editor = composer.getByRole("textbox", { name: "Comment on the page" });
+		const add = composer.getByRole("button", { name: "Keep private" });
 		const status = page.locator("#comment-status");
 		await editor.fill("This Add will be refused");
 		const firstAdd = page.waitForRequest((request) => isCommentAction(request, "add"));
@@ -1635,7 +1803,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		);
 		await add.click();
 		await expect(status).toHaveText(
-			"Could not verify that the comment was added. Retry Add comment to check the same submission. This tab cannot recover the submission after a reload.",
+			"Could not verify that the comment was added. Try saving again to check the same submission. This tab cannot recover the submission after a reload.",
 		);
 		const retryAdd = page.waitForRequest((request) => isCommentAction(request, "add"));
 		await add.click();
@@ -1647,11 +1815,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const comment = "Local annotation from exact source";
 		await editor.fill(comment);
 		await add.click();
-		await expect(status).toHaveText("Comment added locally");
+		await expect(status).toHaveText("Saved privately. Not sent to Pi.");
 		await page.locator("#comments > summary").click();
-		await expect(page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem")).toHaveText(comment);
-		await page.getByRole("button", { name: "Close review" }).click();
-		await expect(status).toHaveText("Review closed.");
+		await expect(page.getByRole("list", { name: "Saved comments" }).getByRole("listitem")).toHaveText(
+			`${comment}Ask Pi…`,
+		);
+		await page.getByRole("button", { name: "Disconnect comments" }).click();
+		await expect(status).toHaveText("Private comments disconnected.");
 		await toolbar.getByRole("button", { name: "Comment", exact: true }).click();
 		await pairPreview(page, terminal);
 		await editor.fill("Keep this text on the original version");
@@ -1665,7 +1835,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		});
 		await add.click();
 		await expect(status).toHaveText(
-			"The binding changed. Reopen the artefact from Pi to review the current version. A previous submission may have saved on this version. This tab cannot recover the submission after a reload.",
+			"This tab no longer matches the conversation. Reopen the artefact from Pi. A previous submission may have saved on this version. This tab cannot recover the submission after a reload.",
 		);
 		await expect(editor).toHaveValue("Keep this text on the original version");
 		await expect(editor).not.toBeEditable();

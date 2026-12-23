@@ -1,4 +1,5 @@
 import type { AnnotationId } from "../api/types.ts";
+import type { ElementPinPoint } from "../domain/annotation-resolution.ts";
 import type { ViewerCommentRow } from "../protocol/viewer-comments.ts";
 import type { ViewerAutosave } from "./viewer-autosave.ts";
 import type { CommentPage } from "./viewer-comment-reply.ts";
@@ -7,6 +8,7 @@ import { ViewerFeedback } from "./viewer-feedback.ts";
 import type { FeedbackOutcome, FeedbackReply, FeedbackRequest } from "./viewer-feedback.ts";
 
 interface FeedbackHost {
+	readonly occurrence: (point: ElementPinPoint) => string;
 	readonly page: () => CommentPage | undefined;
 	readonly send: (request: FeedbackRequest, receive: (reply: FeedbackReply | undefined) => void) => void;
 	readonly finish: (outcome: FeedbackOutcome) => void;
@@ -19,10 +21,10 @@ function preventRepeat(event: Readonly<Pick<KeyboardEvent, "key" | "repeat" | "p
 	}
 }
 
-function previewItem(row: ViewerCommentRow) {
+function previewItem(row: ViewerCommentRow, occurrence: FeedbackHost["occurrence"]) {
 	const item = document.createElement("li");
 	const target = document.createElement("strong");
-	target.textContent = { document: "Whole artefact", pin: "Element pin", quote: "Selected text" }[row.kind];
+	target.textContent = { document: "Whole artefact", pin: "Selected detail", quote: "Selected text" }[row.kind];
 	item.append(target);
 	function addPassage(text: string) {
 		const passage = document.createElement("blockquote");
@@ -35,7 +37,7 @@ function previewItem(row: ViewerCommentRow) {
 	comment.textContent = row.comment;
 	const details = document.createElement("details");
 	const summary = document.createElement("summary");
-	summary.textContent = "Target details";
+	summary.textContent = "Location details";
 	details.append(summary);
 	function field(label: string, value: string) {
 		const line = document.createElement("p");
@@ -49,6 +51,10 @@ function previewItem(row: ViewerCommentRow) {
 		field("Start offset", String(row.start));
 	}
 	if (row.kind === "pin") {
+		const position = row.locatable ? occurrence(row.point) : "";
+		if (position) {
+			target.append(` · ${position}`);
+		}
 		if (row.context !== undefined) {
 			addPassage(row.context);
 		}
@@ -98,16 +104,15 @@ export function createFeedbackControls(host: FeedbackHost) {
 	}
 
 	function show(rows: readonly ViewerCommentRow[], destination: string | undefined) {
-		heading.textContent = "Send comments to Pi?";
+		heading.textContent = "Send to Pi?";
 		const recipient = document.createElement("bdi");
 		recipient.textContent = destination ?? "Paired session";
-		status.replaceChildren(
-			"Pi conversation · ",
-			recipient,
-			document.createElement("br"),
-			"Ask Pi shares these comments and their targets and requests a reply now. Send for later adds them to this branch without requesting a reply. You cannot edit or delete shared comments. Other notes stay private.",
-		);
-		list.replaceChildren(...rows.map((row) => previewItem(row)));
+		const guidance = document.createElement("span");
+		guidance.className = "send-guidance";
+		guidance.textContent =
+			"Ask Pi for a reply now, or send without requesting one. Your other notes stay private. You can’t edit or delete sent comments.";
+		status.replaceChildren("Pi conversation · ", recipient, " ", guidance);
+		list.replaceChildren(...rows.map((row) => previewItem(row, host.occurrence)));
 		list.hidden = false;
 		list.scrollTop = 0;
 		ask.hidden = false;
@@ -164,15 +169,41 @@ export function createFeedbackControls(host: FeedbackHost) {
 	}
 	confirm.addEventListener("click", submit);
 	ask.addEventListener("click", submit);
+	function preview(page: CommentPage, ids: ReadonlySet<AnnotationId>) {
+		if (dialog.open || host.page() !== page) {
+			return;
+		}
+		const rows = feedback.preview(page, ids);
+		if (rows) {
+			show(rows, page.destination);
+		}
+	}
+
+	function previewOne(page: CommentPage, id: AnnotationId) {
+		preview(page, new Set([id]));
+	}
+
+	function askControl(page: CommentPage, row: ViewerCommentRow) {
+		const button = document.createElement("button");
+		button.type = "button";
+		button.className = "ask-private";
+		button.textContent = "Ask Pi…";
+		button.setAttribute("aria-description", row.comment);
+		button.addEventListener("keydown", preventRepeat);
+		button.addEventListener("click", (event) => {
+			if (event.isTrusted && !button.disabled && button.isConnected) {
+				previewOne(page, row.annotationId);
+			}
+		});
+		controls.push(button);
+		return button;
+	}
+
 	send.addEventListener("keydown", preventRepeat);
 	send.addEventListener("click", (event) => {
 		const page = host.page();
-		if (!event.isTrusted || send.disabled || !page || dialog.open) {
-			return;
-		}
-		const preview = feedback.preview(page, selected);
-		if (preview) {
-			show(preview, page.destination);
+		if (event.isTrusted && !send.disabled && page) {
+			preview(page, selected);
 		}
 	});
 
@@ -217,7 +248,10 @@ export function createFeedbackControls(host: FeedbackHost) {
 		return input;
 	}
 	return {
+		dismiss,
 		control,
+		askControl,
+		previewOne,
 		replace(page?: CommentPage) {
 			close();
 			selected.clear();

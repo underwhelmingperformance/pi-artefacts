@@ -83,7 +83,7 @@ describe(startInertPreview, () => {
 				preview: paragraphs.find(({ text }) => text.startsWith("The preview uses"))?.text,
 				download: paragraphs.find(({ attributes }) => attributes["id"] === "static-export-help")?.text,
 			}).toStrictEqual({
-				preview: `The preview uses index.html. Choose Exact source to inspect the files.${preview}`,
+				preview: `The preview uses index.html. Choose Source to inspect the files.${preview}`,
 				download: `This copy of index.html excludes scripts, comments and app data.${download}`,
 			});
 		} finally {
@@ -408,7 +408,7 @@ describe(startInertPreview, () => {
 					htmlElement(
 						"details",
 						{ id: "interactive-diagnostics" },
-						"HTML diagnostics (4)index.html, line 2, column 4: <img> & text3 more omitted.",
+						"Detailsindex.html, line 2, column 4: <img> & text3 more omitted.",
 					),
 				],
 				list: [
@@ -622,7 +622,7 @@ describe(startInertPreview, () => {
 				gap: sockets.request(0, preview.url, { target: `/p/${capability}/versions/3/entry-source` }).status,
 				reads: [...calls],
 			}).toStrictEqual({
-				buttons: ["Exact source", "Preview", "Read version 1 entry source"],
+				buttons: ["Source", "Preview", "Read version 1 entry source"],
 				links: [
 					{ href: `/p/${capability}/export/static.html`, hidden: false, text: "Download static HTML (version 4)" },
 					{ href: "viewer#source", hidden: false, text: "index.html" },
@@ -768,7 +768,7 @@ describe(startInertPreview, () => {
 				links: elements(sockets.request(0, preview.url).body, ["a"]).map(({ text }) => text),
 				earlier: sockets.request(0, preview.url, { target: `/p/${capability}/versions/3/entry-source` }).status,
 			}).toStrictEqual({
-				buttons: ["Exact source", "Preview"],
+				buttons: ["Source", "Preview"],
 				links: ["Download static HTML (version 4)", "index.html"],
 				earlier: 404,
 			});

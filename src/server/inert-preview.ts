@@ -625,7 +625,7 @@ function interactiveDiagnostics({ diagnostics, omittedDiagnostics }: Interactive
 		})
 		.join("");
 	const omitted = omittedDiagnostics === 0 ? "" : `<p>${omittedDiagnostics} more omitted.</p>`;
-	return `<details id="interactive-diagnostics"><summary>HTML diagnostics (${count})</summary><ol aria-label="HTML diagnostics" tabindex="0">${items}</ol>${omitted}</details>`;
+	return `<details id="interactive-diagnostics"><summary aria-label="Details · HTML diagnostics (${count})">Details</summary><ol aria-label="HTML diagnostics" tabindex="0">${items}</ol>${omitted}</details>`;
 }
 
 async function interactiveFrame(
@@ -901,7 +901,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 				: ` <button type="button" id="follow-artefact"${openVersion ? " data-can-open" : ""} data-url="${followPath}" data-frame="${renditionPath}" data-version="${ref.version}" hidden>Follow</button>`;
 		const images = sources.some(({ content: file }) => file.kind === "image") ? " img-src data:;" : "";
 		const frameSources = `${shell.origin}${renditionPath}${interactiveUrl === undefined ? "" : ` ${interactiveUrl}`}`;
-		const modeControls = `<div id="view-mode" role="group" aria-label="View mode" hidden><button type="button" id="show-source" aria-pressed="true">Exact source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${dataControl}${followControl}${commentControl}</div>`;
+		const modeControls = `<div id="view-mode" role="group" aria-label="View mode" hidden><button type="button" id="show-source" aria-label="Exact source" aria-pressed="true">Source</button> <button type="button" id="show-rendition" aria-label="Limited source-derived preview" aria-pressed="false"${rendition.kind === "unavailable" ? " disabled" : ""}>Preview</button>${runControl}${dataControl}${followControl}${commentControl}</div>`;
 		const commentsPath = `/p/${capability}/comments`;
 		const earlierAvailable = rendition.kind === "available" && ref.version > 1;
 		const commentsMarkup =
@@ -918,7 +918,7 @@ export async function startInertPreview(value: unknown, dependencies: InertPrevi
 <h1><bdi>${heading}</bdi></h1>
 <span class="version">Version ${ref.version}</span>
 <details><summary>Scripts off${previewHint}</summary>
-<p>${renditionHelp("The preview uses index.html. Choose Exact source to inspect the files.", rendition)}</p>
+<p>${renditionHelp("The preview uses index.html. Choose Source to inspect the files.", rendition)}</p>
 </details>
 ${exportControl(ref.version, downloadStem, exportPath, download, renderPath, exportHtml === undefined ? undefined : interactivePath)}
 </header>`;

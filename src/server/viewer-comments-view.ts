@@ -17,11 +17,11 @@ export function viewerCommentControls({ targets, text }: ReviewContent): string 
 	}
 	const passage =
 		text !== undefined && text.trim() !== ""
-			? '<button type="button" id="select-passage" aria-controls="rendition-panel" disabled>Select passage</button>'
+			? '<button type="button" id="select-passage" aria-controls="rendition-panel" disabled>Select text</button>'
 			: "";
 	const pick =
 		targets.size > 0
-			? '<button type="button" id="pick-element" aria-pressed="false" disabled>Pick element</button>'
+			? '<button type="button" id="pick-element" aria-pressed="false" disabled>Point on page</button>'
 			: "";
 	return `<div id="comment-targets" role="group" aria-labelledby="comment-targets-label">
 <span id="comment-targets-label">Comment</span>
@@ -32,19 +32,27 @@ ${passage}${pick}</div>`;
 export function viewerCommentsMarkup(path: string, title: string, version: number, earlierAvailable = false): string {
 	const recovery = createHash("sha256").update(path).digest("hex");
 	return `<div id="viewer-comments" data-url="${escapeSource(path)}" data-recovery="${recovery}" hidden>
-<section id="review-pairing" aria-label="Pair review with Pi" hidden>
-<p id="pairing-help" hidden>In Pi, press F8 to show the code. Press Enter only if it matches <code id="pairing-code"></code>. If F8 is unavailable, paste or type this code in Pi and press Enter. Then continue here.</p>
+<section id="review-pairing" aria-label="Connect this tab to Pi" hidden>
+<h2>Connect this tab to Pi</h2>
+<p>Read and save private comments here. You choose what to send.</p>
+<div id="pairing-help" hidden>
+<code id="pairing-code"></code>
+<p>In Pi, press <kbd>F8</kbd>. Press <kbd>Enter</kbd> only if the codes match. Otherwise press <kbd>Esc</kbd>.</p>
+<p>No F8 key? Paste or type this code at the pairing prompt in Pi and press Enter.</p>
+</div>
+<div class="pairing-actions">
 <button type="button" id="copy-code" aria-describedby="pairing-help" hidden>Copy code</button>
-<span role="status" id="copy-status"></span>
-<button type="button" id="continue-review">Continue review</button>
+<button type="button" id="continue-review">Continue in this tab</button>
+</div>
+<p role="status" id="copy-status"></p>
 </section>
 <section id="comment-composer" aria-labelledby="comment-heading" hidden>
 <h2 id="comment-heading">Whole artefact</h2>
 <p>${escapeSource(title)} · Version ${version}</p>
 <p id="comment-target" role="status" tabindex="0" hidden><strong></strong> <bdi></bdi></p>
 <form id="comment-form" method="post" autocomplete="off">
-<label id="comment-label" for="whole-artefact-comment">Whole-artefact comment</label>
-<textarea id="whole-artefact-comment" rows="4" maxlength="16384" required disabled spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" writingsuggestions="false"></textarea>
+<label id="comment-label" for="whole-artefact-comment">Comment on the page</label>
+<textarea id="whole-artefact-comment" placeholder="Ask a question or describe a change" rows="4" maxlength="16384" required disabled spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" writingsuggestions="false"></textarea>
 <div id="draft-feedback">
 <p id="draft-status" role="status"></p>
 <button type="button" id="find-earlier-draft" hidden>Find earlier draft</button>
@@ -65,7 +73,10 @@ export function viewerCommentsMarkup(path: string, title: string, version: numbe
 </div>
 <button type="button" id="retry-draft" hidden>Retry draft</button>
 </div>
-<button type="submit" id="add-comment" disabled>Add comment</button>
+<div class="composer-actions">
+<button type="submit" id="add-comment" disabled>Keep private</button>
+<button type="submit" id="ask-comment" hidden disabled>Ask Pi…</button>
+</div>
 <button type="button" id="discard-draft" hidden>Discard draft</button>
 <button type="button" id="new-submission" hidden>Use a new submission</button>
 <button type="button" id="refresh-comments" hidden>Refresh comments</button>
@@ -97,22 +108,22 @@ export function viewerCommentsMarkup(path: string, title: string, version: numbe
 <p id="send-status" role="status"></p>
 <ol aria-label="Comments to send" tabindex="0" hidden></ol>
 <div><button type="button" id="cancel-send">Cancel</button>
-<button type="button" id="confirm-send">Send for later</button>
+<button type="button" id="confirm-send">Send only</button>
 <button type="button" id="confirm-ask">Ask Pi</button></div>
 </dialog>
 <details id="comments"><summary>Comments</summary>
-<p id="send-privacy" hidden>Select private comments to share with the paired conversation. You can ask Pi for a reply or send them for later.</p>
+<p id="send-privacy" hidden>Choose which notes to share with Pi.</p>
 <p id="check-help" hidden>Check delivery looks for the original message in Pi. If Pi confirms the message is missing, all comments in that message become private again. You can edit them or choose to share them again.</p>
 <button type="button" id="retry-comments" hidden>Refresh comments</button>
-<p id="empty-comments" hidden>No comments submitted.</p>
-<ol id="submitted-annotations" aria-label="Submitted annotations" tabindex="-1" hidden></ol>
+<p id="empty-comments" hidden>No comments yet.</p>
+<ol id="submitted-annotations" aria-label="Saved comments" tabindex="-1" hidden></ol>
 <p id="send-restriction" hidden>Wait for your draft to save or resolve any unsaved edits before sending or checking delivery.</p>
 <button type="button" id="send-selected" hidden disabled>Share selected…</button>
 <button type="button" id="newest-comments" hidden>Newest comments</button>
 <button type="button" id="older-comments" hidden>Older comments</button>
 ${earlierAvailable ? viewerEarlierPinsMarkup(version) : ""}
 </details>
-<button type="button" id="close-review" hidden>Close review</button>
-<button type="button" id="dismiss-review" hidden>Dismiss review in this tab</button>
+<button type="button" id="close-review" hidden>Disconnect comments</button>
+<button type="button" id="dismiss-review" hidden>Hide comments in this tab</button>
 </div>`;
 }

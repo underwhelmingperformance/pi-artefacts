@@ -186,5 +186,6 @@ export type Reply =
 			readonly canSend?: true;
 			readonly destination?: string;
 			readonly saved?: true;
+			readonly addedAnnotationId?: AnnotationId;
 			readonly newest?: true;
 	  };

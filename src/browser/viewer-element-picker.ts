@@ -73,6 +73,7 @@ export interface ElementPicker {
 	readonly picking: () => boolean;
 	readonly label: (point: ElementPinPoint) => string;
 	readonly ordinal: (point: ElementPinPoint) => number;
+	readonly occurrence: (point: ElementPinPoint) => string;
 	readonly available: () => boolean;
 	readonly canSubmit: () => boolean;
 	readonly visible: () => boolean;
@@ -178,6 +179,13 @@ export function createElementPicker(
 	const commentsSummary = element("#comments > summary", HTMLElement);
 	const { navigation, version } = panel.dataset;
 	const inventory = targets();
+	const repeats = new Map<string, number>();
+	const occurrence = new Map<string, number>();
+	for (const [id, { label }] of inventory) {
+		const next = (repeats.get(label) ?? 0) + 1;
+		repeats.set(label, next);
+		occurrence.set(id, next);
+	}
 
 	function target(id: string) {
 		const row = inventory.get(id);
@@ -233,7 +241,7 @@ export function createElementPicker(
 		offered = quote;
 		quoteButton.hidden = !quote;
 		if (passage) {
-			passage.textContent = quote ? "Use passage" : "Select passage";
+			passage.textContent = quote ? "Use passage" : "Select text";
 			passage.setAttribute("aria-controls", quote ? "comment-composer" : "rendition-panel");
 		}
 	}
@@ -277,8 +285,7 @@ export function createElementPicker(
 	quoteButton.addEventListener("click", choosePassage);
 	frame.after(markers, quoteButton);
 	const viewportKey = () => `${frame.clientWidth}:${frame.clientHeight}`;
-	const pickHelp =
-		"Choose an element. Use Tab to move and Enter to select. Scroll the preview to see more targets. Press Escape to cancel.";
+	const pickHelp = "Click a detail or use Tab and Enter. Scroll to see more. Press Escape to cancel.";
 	const pickAdvisory = "Select the element again when it’s visible in the preview.";
 	let spotlight:
 		| {
@@ -1045,7 +1052,7 @@ export function createElementPicker(
 			stop(picking.departedAt === 0 && ownsPickFocus());
 			status.textContent =
 				data["reason"] === "collapsed"
-					? "Open a disclosure in Preview, then choose Pick element again."
+					? "Open a disclosure in Preview, then choose Point on page again."
 					: "There are no elements with selectable layout boxes in this preview. You can still comment on the whole artefact.";
 			syncControls();
 		} else if (data["kind"] === "highlight" && size === 7 && !limited("highlight")) {
@@ -1167,6 +1174,10 @@ export function createElementPicker(
 		picking: () => picking !== undefined,
 		label: (point) => target(point.nodeId).label,
 		ordinal: (point) => target(point.nodeId).ordinal,
+		occurrence: (point) => {
+			const count = repeats.get(target(point.nodeId).label);
+			return count !== undefined && count > 1 ? `${occurrence.get(point.nodeId)} of ${count}` : "";
+		},
 		available: () => (connection.kind === "unpaired" || connection.kind === "ready") && visible(),
 		canSubmit: () => ready() && Boolean(connection.review) && picking === undefined,
 		visible,

@@ -17,7 +17,7 @@ revoke agent access while Pi is busy. Use a saved session for private review and
 [create]: #create-and-revise-an-artefact
 [find]: #find-a-publication
 [view]: #view-run-and-check-a-version
-[review]: #review-a-version-and-send-feedback
+[review]: #ask-pi-or-keep-a-private-note
 [export]: #export-a-version
 [fork]: #fork-a-session
 [form]: #open-the-separate-review-form
@@ -114,13 +114,13 @@ including when the agent asks Pi to open a viewer.
 **Preview** shows a copy of `index.html` with supported CSS, SVG drawings and local PNG images. It omits authored
 scripts, forms, active links and external resources. Expand **Scripts off** for details or **Preview omissions** while
 following updates. If the page draws its contents with scripts, choose **Run** when available or ask Pi for a static
-alternative. **Exact source** still lets you inspect supported text files.
+alternative. **Source** still lets you inspect supported text files.
 
-Choose **Exact source** to read HTML, CSS, JavaScript, JSON, SVG, Markdown or plain text without running the code.
-Select a file to see its contents. You can also inspect supported PNG images here. Back and Forward restore the last
-reading position for each file while the page is open. If file selection fails in a review, choose **Retry source
-selection**. When Pi opens a version by its exact reference, you can also inspect the previous publication’s
-`index.html` if one exists. That view is read-only.
+Choose **Source** to read HTML, CSS, JavaScript, JSON, SVG, Markdown or plain text without running the code. Select a
+file to see its contents. You can also inspect supported PNG images here. Back and Forward restore the last reading
+position for each file while the page is open. If file selection fails in a review, choose **Retry source selection**.
+When Pi opens a version by its exact reference, you can also inspect the previous publication’s `index.html` if one
+exists. That view is read-only.
 
 ### Watch revisions
 
@@ -144,8 +144,8 @@ documents][data], **Run with data** requests separate approval.
 
 **Run** needs JavaScript and a browser that enforces [Connection-Allowlist] and reports its active policy. We tested
 Chromium 158. If the browser cannot confirm enforcement, the viewer shows **Scripts remain off**. Expand **Run
-unavailable** for preparation errors, such as a missing library. **HTML diagnostics** lists parser messages for
-`index.html`. It cannot report runtime errors.
+unavailable** for preparation errors, such as a missing library. Open **Details** to see any problems that the HTML
+parser found in `index.html`. The parser cannot report runtime errors.
 
 Choose **Close** to discard the interactive state. Press Shift+Tab to return to **Close** if the page handles Escape.
 Edits already saved to local documents persist. To annotate the page, use **Preview**.
@@ -166,17 +166,17 @@ comments or private documents.
 
 Run `/artefacts close`. Choose the title and version or the library scope. Pi shows when each viewer opened in UTC. Save
 or copy unfinished comments first. Choose **Close viewer** to revoke the URL for all tabs that use it. **Keep open**
-cancels the request. Closing a browser tab or choosing **Close review** leaves the viewer available to other tabs. Pi
-cannot close a page already loaded in your browser.
+cancels the request. Closing a browser tab or choosing **Disconnect comments** leaves the viewer available to other
+tabs. Pi cannot close a page already loaded in your browser.
 
-## Review a version and send feedback
+## Ask Pi or keep a private note
 
 Use `/artefacts` from the branch that selected the version. Start a comment or expand **Comments**. When the browser
 shows an eight-character code, press F8 in Pi to compare the codes. Press Enter only if the code matches the tab that
 you want to use. A shared link alone cannot grant someone access to your private notes.
 
 If Pi doesn’t offer F8, choose **Copy code** in the tab, paste the code in Pi and press Enter. You can also type the
-code. Return to that tab and choose **Continue review** after either method.
+code. Return to that tab and choose **Continue in this tab** after either method.
 
 The path to the saved Pi session must be absolute and free of symbolic links. This includes its parent directories. If
 the viewer reports a problem with the session path, reopen the session using the real path to the file. Then type
@@ -184,18 +184,20 @@ the viewer reports a problem with the session path, reopen the session using the
 
 ### Add a comment
 
-- **Whole artefact** opens a comment on the version. This option also works in **Exact source**.
-- **Pick element** lets you click or tap a point, or use Tab and Enter. Expand any collapsed sections first. Escape
-  cancels picking. If you switch modes or reload the preview frame before adding the comment, pick the element again.
-  The editor keeps your text.
-- To quote a passage, choose **Select passage**, select text across one or more paragraphs and choose **Comment on
+- **Whole artefact** opens a comment on the version. This option also works in **Source**.
+- **Point on page** lets you click or tap a point, or use Tab and Enter. If a code appears, connect the tab and choose
+  **Point on page** again. Expand any collapsed sections first. Escape cancels picking. If you switch modes or reload
+  the preview frame before adding the comment, pick the element again. The editor keeps your text.
+- To quote a passage, choose **Select text**, select text across one or more paragraphs and choose **Comment on
   selection**. Check the exact quotation above the editor before saving. The browser can select text behind another
   element or outside a clipped area. If the quotation differs from what you intended, select the passage again. You can
   switch to source without losing the quotation.
 
-Choose **Add comment** to save the comment locally. Once the save succeeds, the editor closes and the viewer removes the
-draft. Choose **Review and send** to open the list if it’s closed. You decide which comments to share. **Close review**
-ends the pairing without sending feedback.
+Choose **Ask Pi…** to check the question and what Pi will see. **Ask Pi** sends the question and asks for a reply.
+**Send only** adds it to the conversation without starting a reply. **Cancel** leaves a private note in **Comments**.
+
+Choose **Keep private** to save the note without opening the confirmation. Once the note is saved, the editor closes and
+clears the draft. **Disconnect comments** ends this tab’s access to private notes. It does not send anything.
 
 ### Recover a draft
 
@@ -209,7 +211,7 @@ earlier draft** to keep both points unchanged. Search is available until you sav
 current point. It stops at a previous discard or submission.
 
 If Pi cannot reopen the current point, a warning tells you that text stays in the tab. Reloading loses any unsaved text.
-You can still use **Add comment** to keep a local comment.
+You can still use **Keep private** to keep a local comment.
 
 If another tab changes the draft, compare the two versions. **Use saved draft** replaces the editor contents. **Keep my
 edits** saves the text and target in this tab. If Pi cannot confirm a save, use **Retry draft**. If a new selection
@@ -222,9 +224,8 @@ browser kept the attempt across a reload, choose **Whole artefact** or **Comment
 
 ### Locate and edit comments
 
-Expand **Comments** (labelled **Review and send** after saving). Use **Locate** to return to a pin, or **Locate text**
-to open any collapsed sections and highlight a quotation. Activate a numbered group of overlapping markers to see its
-comments.
+Expand **Comments**. Use **Locate** to return to a pin, or **Locate text** to open any collapsed sections and highlight
+a quotation. Activate a numbered group of overlapping markers to see its comments.
 
 For an unsent comment on the selected version, choose **Edit comment** and **Save changes**, or **Delete comment** and
 confirm. Press Escape to cancel. Editing keeps the original target and leaves any separate draft untouched.
@@ -235,21 +236,26 @@ choosing **Refresh comments**.
 
 ### Share feedback and read replies
 
-1. Select comments on the current page and choose **Share selected…**.
+1. Open **Comments** and choose **Ask Pi…** beside a note. To share several at once, select them on the current page and
+   choose **Share selected…**.
 2. Check the conversation, title, version and the comments with their targets. Choose **Ask Pi** to request a reply in
-   that conversation now or **Send for later** to share the comments without requesting a reply. Both choices end the
+   that conversation now or **Send only** to share the comments without requesting a reply. Both choices end the
    pairing. Unselected comments and drafts stay private.
 3. Look in the Pi conversation for the receipt. If Pi received the comments but could not start, type “Please answer my
-   comments” there. You do not need to share them again. A request can finish without a saved answer. Pi can still
-   answer on that branch after publishing a revision. Checking out another version ends reply access for those comments.
+   comments” there. You do not need to share them again. After another turn or a reload, use `/artefacts` to reopen the
+   viewer before asking a new question. A request can finish without a saved answer. Pi can still answer on that branch
+   after publishing a revision. Checking out another version ends reply access for those comments.
 4. Pair again on the current version. For a question about a previous version, expand **Earlier comments**. Choose
    **Replies** beside a sent comment to see the original version and newest replies first. Use **Older replies** to
    continue or **Newest replies** to refresh. Press Escape to return.
 
-You cannot edit or delete comments marked **Sent**. If the browser could not confirm delivery, choose **Check
-delivery**. Pi checks both the live conversation and the saved session. If the message is missing from both, the
-comments become private and editable again. Select them again to send them. An inconclusive check leaves the comments
-pending. The check never sends feedback.
+If the browser could not confirm delivery, reopen the artefact from Pi and reconnect in **Comments**.
+
+- **Sent** means Pi received the comment. You cannot edit or delete it. You do not need to send it again.
+- If you can still edit the note, it remains private.
+- If you see **Check delivery**, choose it to check the conversation and the saved session. If the message is missing
+  from both, the comments become private and editable again. An inconclusive check leaves the comments pending. The
+  check never sends feedback.
 
 ### Locate comments on a revision
 
@@ -287,11 +293,10 @@ application data and changes made during a run. Pi suggests a filename based on 
 When you open **Export**, Pi checks whether it can include the scripts and assets in a standalone file. A page that
 loads Pi’s local document library needs the viewer. Use static HTML to save the published content.
 
-PNG and PDF keep the sections that you opened in **Preview**. If you go straight to **Exact source**, the published
-defaults apply. Choose **Expand all sections in PNG and PDF** to include every section without changing the preview.
-Both formats wrap long lines of code and need the same managed browser as the [layout check][checks]. HTML downloads
-work without it. If a download fails, read the explanation in **Export** and check the [interactive export
-restrictions][restrictions].
+PNG and PDF keep the sections that you opened in **Preview**. If you go straight to **Source**, the published defaults
+apply. Choose **Expand all sections in PNG and PDF** to include every section without changing the preview. Both formats
+wrap long lines of code and need the same managed browser as the [layout check][checks]. HTML downloads work without it.
+If a download fails, read the explanation in **Export** and check the [interactive export restrictions][restrictions].
 
 [checks]: #check-desktop-and-phone-layouts
 [restrictions]: reference.md#interactive-html-export

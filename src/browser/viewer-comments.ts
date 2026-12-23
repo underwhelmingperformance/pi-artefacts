@@ -19,6 +19,7 @@ import {
 import type { CommentPage, SelectedReply } from "./viewer-comment-reply.ts";
 import { createCommentRevision } from "./viewer-comment-revision.ts";
 import { data, element } from "./viewer-dom.ts";
+import { sameTarget } from "./viewer-draft.ts";
 import type { DraftContent } from "./viewer-draft.ts";
 import { createViewerEarlierPins } from "./viewer-earlier-pins.ts";
 import { createElementPicker } from "./viewer-element-picker.ts";
@@ -66,14 +67,14 @@ const earlierDraftMessages = {
 	loading: "Looking for an earlier private draft…",
 	empty: "No earlier private draft found.",
 	failed: "Could not check for an earlier private draft. Try again.",
-	found: "Earlier private draft found. Review the text and target before copying.",
+	found: "Earlier private draft found. Check the wording and location before copying.",
 };
 
 const composerLabels = {
-	document: ["Whole artefact", "Whole-artefact comment"],
-	element: ["Element pin", "Element comment"],
-	lost: ["Element pin", "Element comment"],
-	quote: ["Selected text", "Text comment"],
+	document: ["Whole artefact", "Comment on the page"],
+	element: ["Selected detail", "Comment on this detail"],
+	lost: ["Selected detail", "Comment on this detail"],
+	quote: ["Selected text", "Comment on this text"],
 } as const;
 
 type PairingOrigin =
@@ -183,13 +184,13 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	const form = element("#comment-form", HTMLFormElement);
 	const text = element("#whole-artefact-comment", HTMLTextAreaElement);
 	const add = element("#add-comment", HTMLButtonElement);
+	const ask = element("#ask-comment", HTMLButtonElement);
 	const newSubmission = element("#new-submission", HTMLButtonElement);
 	const refresh = element("#refresh-comments", HTMLButtonElement);
 	const retryComments = element("#retry-comments", HTMLButtonElement);
 	const notice = element("#comment-status", HTMLElement);
 	const details = element("#comments", HTMLDetailsElement);
 	const summary = element("#comments > summary", HTMLElement);
-	const commentsLabel = summary.textContent;
 	const list = element("#submitted-annotations", HTMLElement);
 	const empty = element("#empty-comments", HTMLElement);
 	const newest = element("#newest-comments", HTMLButtonElement);
@@ -201,7 +202,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	let pairingOrigin: PairingOrigin = { kind: "review" };
 	let authority: Authority = { kind: "unpaired" };
 	let selection: Selection = { kind: "document" };
-	let revealingMarker = false;
+	let revealingComments = false;
 	let focusEpoch = 0;
 	let pickWindowEpoch = 0;
 	function revealComposer() {
@@ -222,6 +223,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	}
 	text.addEventListener("focus", revealComposer);
 	visualViewport?.addEventListener("resize", revealComposer);
+	new ResizeObserver(revealComposer).observe(composer);
 	document.addEventListener("focusin", () => {
 		focusEpoch++;
 	});
@@ -343,6 +345,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	});
 
 	const feedback = createFeedbackControls({
+		occurrence: (point) => picker?.occurrence(point) ?? "",
 		page: () => (authority.kind === "paired" && authority.freshness === "current" ? authority.page : undefined),
 		send: (input, receive) => {
 			void submitFeedback(input, receive);
@@ -438,7 +441,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 				const { position } = anchor.point;
 				return picker
 					? `Target ${picker.ordinal(anchor.point)} · ${picker.label(anchor.point)} · x ${position.x}, y ${position.y}`
-					: "Element pin";
+					: "Selected detail";
 			}
 			case "document": {
 				return "Whole artefact";
@@ -562,6 +565,10 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		}
 		retryDraft.hidden = state?.kind !== "uncertain" && drafts.status !== "failed";
 		retryDraft.disabled = locked;
+		if (drafts.status === "failed" && feedback.active && !feedback.pending) {
+			feedback.dismiss();
+			retryDraft.focus();
+		}
 		discard.hidden = editor === undefined || (!editor.saved && !text.value) || submission.attempt !== undefined;
 		discard.disabled = locked || state?.kind === "conflict" || state?.kind === "saving" || state?.kind === "uncertain";
 	}
@@ -647,15 +654,15 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		return locate;
 	}
 
-	const pinPages = picker
-		? new ViewerPinPages(picker, syncLocate, () => {
-				if (!details.open) {
-					revealingMarker = true;
-					details.open = true;
-				}
-				return summary;
-			})
-		: undefined;
+	function revealComments() {
+		if (!details.open) {
+			revealingComments = true;
+			details.open = true;
+		}
+		return summary;
+	}
+
+	const pinPages = picker ? new ViewerPinPages(picker, syncLocate, revealComments) : undefined;
 	const earlierPins = createViewerEarlierPins(
 		pinPages,
 		quoteControl,
@@ -695,10 +702,10 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		const quote = pendingAdd ? pendingAdd.quote : selected;
 		const pickAgain = selection.kind === "lost" && !pendingAdd;
 		const isElement = Boolean(point) || pickAgain;
-		const hint = pickAgain ? "In Preview, choose Pick element again before adding this comment." : "";
+		const hint = pickAgain ? "In Preview, choose Point on page again before adding this comment." : "";
 		const label = quote?.exact ?? (point && picker ? picker.label(point) : hint);
 		target.toggleAttribute("data-quote", quote !== undefined);
-		const ordinal = point && picker ? `Target ${picker.ordinal(point)}` : "";
+		const ordinal = point && picker ? picker.occurrence(point) : "";
 		const [title, fieldLabel] = composerLabels[point ? "element" : selection.kind];
 		heading.textContent = title;
 		textLabel.textContent = fieldLabel;
@@ -717,7 +724,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	}
 	const openLabel = open.textContent;
 	const checkPreviousAdd = "A previous submission may have saved. Pair with Pi to check the same submission.";
-	const pickPaired = "Review paired. Choose Pick element in Preview to select a target.";
+	const pickPaired = "Connected. Choose Point on page and select a detail.";
 
 	function loadDraft(capability: string) {
 		if (pairingOrigin.kind === "quote") {
@@ -741,8 +748,8 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	}
 
 	function retryAdd(message: string) {
-		const requirement = submission.attempt?.pin ? " Element comments require Preview." : "";
-		return withReloadWarning(`${message}${requirement} Retry Add comment to check the same submission.`);
+		const requirement = submission.attempt?.pin ? " Open Preview to comment on this detail." : "";
+		return withReloadWarning(`${message}${requirement} Try saving again to check the same submission.`);
 	}
 
 	function busy(disabled = false) {
@@ -775,7 +782,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		const { state } = pairingFlow;
 		pairing.hidden = state.kind === "inactive";
 		proceed.textContent =
-			state.kind === "offered" || state.kind === "offer-hidden" ? "Continue review" : "Start review";
+			state.kind === "offered" || state.kind === "offer-hidden" ? "Continue in this tab" : "Connect to Pi";
 		const shownCode = state.kind === "offered" ? state.code : "";
 		if (code.textContent !== shownCode) {
 			code.textContent = shownCode;
@@ -826,6 +833,8 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 				(selection.kind === "lost" && !pendingAdd) ||
 				(Boolean(selection.point ?? pendingAdd?.pin) && picker?.visible() !== true),
 		);
+		ask.hidden = authority.kind !== "paired" || !authority.page.canSend;
+		ask.disabled = ask.hidden || add.disabled;
 		const locked = busy(stale || authority.kind !== "paired" || picking || recovery !== "editable");
 		feedback.sync(locked, drafts.feedbackState);
 		for (const button of list.querySelectorAll<HTMLButtonElement>("button[data-revision], button[data-replies]")) {
@@ -952,7 +961,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 
 	const staleFeedback = "Comments changed. Refresh comments and make a new selection.";
 	const deliveryUnknown =
-		"Could not confirm delivery. Reopen the artefact from Pi, pair again and choose Check delivery in Comments. If Pi confirms the message is missing, the comments become private again.";
+		"Could not confirm delivery. Reopen the artefact from Pi and reconnect in Comments. If you see Sent, Pi received your comment. Use Check delivery if available. Editable notes are still private.";
 
 	const releasedFeedback = "Pi found no delivery. The comments are private again.";
 
@@ -977,16 +986,17 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 			const messages = {
 				sent: "Comments sent to Pi. To request a reply, tell Pi “Please answer my comments.” Pair again to read replies.",
 				started:
-					"Comments sent. Pi started a reply in this conversation. When Pi finishes, pair again and open Comments to read replies. After a revision, look in Earlier.",
+					"Sent. Pi started a reply. Watch in the terminal or reconnect in Comments to check for a saved answer. On a newer version, open Earlier comments.",
 				"not-started":
 					"Comments sent to Pi. A reply did not start. In the paired conversation, tell Pi “Please answer my comments.” You do not need to send them again.",
-				confirmed: "Pi confirmed the earlier delivery to the original branch. Pair again to continue reviewing.",
+				confirmed: "Pi received your comments in the original conversation. Reconnect to read replies.",
 				pending: deliveryUnknown,
 				released: releasedFeedback,
 				unknown: deliveryUnknown,
 				stale: staleFeedback,
 			};
 			notice.textContent = messages[outcome];
+			review.dataset["delivery"] = "";
 		}
 		syncControls();
 		notice.focus();
@@ -1001,7 +1011,10 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		const placements: Placement[] = [];
 		const items = result.comments.map((row, index) => {
 			const item = document.createElement("li");
-			item.textContent = row.comment;
+			const message = document.createElement("p");
+			message.dir = "auto";
+			message.textContent = row.comment;
+			item.append(message);
 			const control = result.canSend && row.feedback?.status !== "sent" ? feedback.control(row, index) : undefined;
 			if (control && !row.feedback) {
 				item.append(control);
@@ -1020,7 +1033,11 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 				placements.push(pinPages.control(item, row.annotationId, row.point));
 			}
 			if (!row.feedback) {
-				item.append(revision.controls(result, row));
+				const controls = revision.controls(result, row);
+				if (result.canSend) {
+					controls.append(feedback.askControl(result, row));
+				}
+				item.append(controls);
 			} else if (row.feedback.status === "sent") {
 				item.append(replies.control(result.capability, row));
 			} else if (control) {
@@ -1047,7 +1064,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 	};
 
 	function clearReview(restoreFocus: RestoreFocus = true) {
-		summary.textContent = commentsLabel;
+		delete review.dataset["delivery"];
 		if (feedback.pending) {
 			actions.cancel()?.abort();
 		}
@@ -1074,16 +1091,13 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 			return notice;
 		}
 		notice.textContent = withReloadWarning(
-			`Review ended. Choose ${openLabel} to pair again.${submission.attempt ? ` ${checkPreviousAdd}` : ""}`,
+			`This tab is no longer connected to Pi. Choose ${openLabel} to pair again.${submission.attempt ? ` ${checkPreviousAdd}` : ""}`,
 		);
 		return open;
 	}
 
 	function endChangedBinding(restoreFocus?: RestoreFocus) {
-		return requireReopen(
-			"The binding changed. Reopen the artefact from Pi to review the current version.",
-			restoreFocus,
-		);
+		return requireReopen("This tab no longer matches the conversation. Reopen the artefact from Pi.", restoreFocus);
 	}
 
 	function requireReopen(message: string, restoreFocus?: RestoreFocus) {
@@ -1122,7 +1136,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 					return endExpiredReview();
 				}
 				if (outcome === "retry") {
-					notice.textContent = "Could not start review. Retry Start review.";
+					notice.textContent = "Couldn’t connect to Pi. Try again.";
 					return proceed;
 				}
 				notice.textContent = submission.attempt ? checkPreviousAdd : "";
@@ -1136,6 +1150,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		if (authority.kind === "blocked" || actions.current) {
 			return;
 		}
+		delete review.dataset["delivery"];
 		const { state } = pairingFlow;
 		if (state.kind !== "inactive") {
 			if (state.kind === "prepared") {
@@ -1244,7 +1259,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 					if (check.kind === "select" && !picker.frameFocusSince(check.frameInput.inputAt)) {
 						return undefined;
 					}
-					notice.textContent = "Could not check review. Choose Pick element to try again.";
+					notice.textContent = "Couldn’t check the connection. Choose Point on page to try again.";
 					return picker.button;
 				}
 				if (check.kind === "start") {
@@ -1345,7 +1360,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 			notice.textContent =
 				outcome === "offered"
 					? "Confirm the pairing code in Pi, then continue."
-					: "Could not continue review. Retry Continue review.";
+					: "Couldn’t connect. Check the code in Pi and try again.";
 			return proceed;
 		});
 	});
@@ -1356,6 +1371,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 			!event.isTrusted ||
 			!navigator.userActivation.isActive ||
 			add.disabled ||
+			(event.submitter === ask && ask.disabled) ||
 			!authority.page ||
 			picker?.picking() === true
 		) {
@@ -1368,7 +1384,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		if (!pendingAdd && selection.point && picker?.canSubmit() !== true) {
 			return;
 		}
-		void submitComment(authority.page);
+		void submitComment(authority.page, event.submitter === ask ? "preview" : "private");
 	});
 
 	async function saveBefore(action: "save-before-add" | "save-before-close") {
@@ -1383,9 +1399,27 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		return actions.finish(controller) !== undefined;
 	}
 
-	async function submitComment(page: CommentPage) {
+	function matchesSubmission(page: CommentPage, result: CommentPage) {
+		if (result.capability !== page.capability) {
+			return false;
+		}
+		if (!result.addedAnnotationId) {
+			return true;
+		}
+		const { attempt } = submission;
+		const row = result.comments.find((entry) => entry.annotationId === result.addedAnnotationId);
+		if (!attempt || result.revision !== attempt.revision + 1 || row?.comment !== attempt.comment) {
+			return false;
+		}
+		if (attempt.quote) {
+			return sameTarget({ kind: "quote", ...attempt.quote }, row);
+		}
+		return attempt.pin ? sameTarget({ kind: "pin", point: attempt.pin }, row) : row.kind === "document";
+	}
+
+	async function submitComment(page: CommentPage, intent: "private" | "preview") {
+		const snapshot = focusOrigin();
 		if (!submission.attempt && drafts.status !== "temporary") {
-			const snapshot = focusOrigin();
 			if (!(await saveBefore("save-before-add"))) {
 				return;
 			}
@@ -1416,8 +1450,10 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 			return;
 		}
 		drafts.stop();
-		void act({ action: "add", capability: page.capability, ...fields }, (result) => {
-			const outcome = submission.finish(result);
+		void act({ action: "add", capability: page.capability, ...fields }, (result): HTMLElement | undefined => {
+			const outcome = submission.finish(
+				result?.kind === "page" && !matchesSubmission(page, result) ? undefined : result,
+			);
 			if ("hadTarget" in outcome && outcome.hadTarget && selection.kind === "document") {
 				selection = { kind: "lost" };
 				drafts.edit();
@@ -1435,11 +1471,21 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 					showPage(result);
 					text.value = "";
 					composer.hidden = true;
-					if (result.canSend && !details.open) {
-						summary.textContent = "Review and send";
-					}
 					void drafts.open(result.capability, "added");
-					notice.textContent = "Comment added locally";
+					if (result.addedAnnotationId === undefined) {
+						notice.textContent = "Note saved. Open Comments to check its status.";
+						return unchanged(snapshot) ? summary : undefined;
+					}
+					notice.textContent = "Saved privately. Not sent to Pi.";
+					if (intent === "preview") {
+						if (!unchanged(snapshot)) {
+							return undefined;
+						}
+						revealComments();
+						list.focus();
+						feedback.previewOne(result, result.addedAnnotationId);
+						return undefined;
+					}
 					return summary;
 				}
 				case "expired": {
@@ -1486,10 +1532,9 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		refresh.focus();
 	});
 	details.addEventListener("toggle", () => {
-		summary.textContent = commentsLabel;
 		earlierPins?.syncDisclosure();
-		if (revealingMarker) {
-			revealingMarker = false;
+		if (revealingComments) {
+			revealingComments = false;
 			return;
 		}
 		if (!details.open) {
@@ -1541,7 +1586,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		if (actions.current?.action === "prepare") {
 			actions.cancel()?.abort();
 			hideReview();
-			notice.textContent = `Review request cancelled in this tab.${submission.attempt ? ` ${checkPreviousAdd}` : ""}`;
+			notice.textContent = `Connection cancelled.${submission.attempt ? ` ${checkPreviousAdd}` : ""}`;
 			syncControls();
 			open.focus();
 			return;
@@ -1562,12 +1607,14 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 			if (result?.kind !== "closed") {
 				authority = { kind: "uncertain", page: authority.page, older: authority.older === true };
 				notice.textContent = withReloadWarning(
-					"Could not confirm that Pi closed review. Retry Close review or dismiss review in this tab.",
+					"Pi didn’t confirm the disconnection. Try again or hide comments in this tab.",
 				);
 				return close;
 			}
 			hideReview();
-			notice.textContent = withReloadWarning(`Review closed.${submission.attempt ? ` ${checkPreviousAdd}` : ""}`);
+			notice.textContent = withReloadWarning(
+				`Private comments disconnected.${submission.attempt ? ` ${checkPreviousAdd}` : ""}`,
+			);
 			return open;
 		});
 	}
@@ -1578,7 +1625,7 @@ function reviewComments(copy: (value: string) => Promise<void>) {
 		actions.cancel()?.abort();
 		hideReview();
 		notice.textContent = withReloadWarning(
-			`Review dismissed in this tab. Could not confirm that Pi closed review.${
+			`Comments hidden in this tab. Pi didn’t confirm the disconnection.${
 				submission.attempt ? ` ${checkPreviousAdd}` : ""
 			}`,
 		);

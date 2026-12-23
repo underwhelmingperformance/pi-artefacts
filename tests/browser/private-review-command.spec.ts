@@ -136,7 +136,7 @@ test("Run opens the exact publication from the Pi viewer and returns to review",
 		dialog.frameLocator("iframe").frameLocator("iframe").getByText("Authored content", { exact: true }),
 	).toBeVisible();
 	await dialog.getByRole("button", { name: "Close" }).click();
-	await expect(page.getByRole("button", { name: "Pick element", exact: true })).toBeEnabled();
+	await expect(page.getByRole("button", { name: "Point on page", exact: true })).toBeEnabled();
 	await terminal.quit();
 });
 
@@ -145,7 +145,7 @@ test("Escape closes the Run dialog without cancelling the element picker", async
 	await using terminal = launchPi("regular", scratch.path, "initial");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
 	await openSelected(page, terminal);
-	const pick = page.getByRole("button", { name: "Pick element", exact: true });
+	const pick = page.getByRole("button", { name: "Point on page", exact: true });
 	await pick.click();
 	await pairPreview(page, terminal);
 	const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -169,14 +169,14 @@ test("Escape closes the Run dialog without cancelling the element picker", async
 	await page.keyboard.up("Escape");
 	await expect(pick).toHaveAttribute("aria-pressed", "true");
 	await target.click();
-	await expect(page.getByRole("textbox", { name: "Element comment" })).toBeVisible();
+	await expect(page.getByRole("textbox", { name: "Comment on this detail" })).toBeVisible();
 	await closeReview(page);
 	await terminal.quit();
 });
 
 async function addPins(page: ReviewPage, terminal: Readonly<Terminal>): Promise<void> {
 	await openSelected(page, terminal);
-	const pick = page.getByRole("button", { name: "Pick element", exact: true });
+	const pick = page.getByRole("button", { name: "Point on page", exact: true });
 	await pick.click();
 	await pairPreview(page, terminal);
 	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
@@ -185,14 +185,14 @@ async function addPins(page: ReviewPage, terminal: Readonly<Terminal>): Promise<
 		await expect(element).toHaveJSProperty("tabIndex", 0);
 		await element.click();
 		await expect(pick).toHaveAttribute("aria-pressed", "false");
-		await page.getByRole("textbox", { name: "Element comment" }).fill(comment);
-		await page.getByRole("button", { name: "Add comment" }).click();
-		await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
+		await page.getByRole("textbox", { name: "Comment on this detail" }).fill(comment);
+		await page.getByRole("button", { name: "Keep private" }).click();
+		await expect(page.getByText("Saved privately. Not sent to Pi.", { exact: true })).toBeVisible();
 	};
 	await publishPin(preview.getByText(originalContext, { exact: true }), "Text pin");
 	await publishPin(preview.getByRole("separator"), "Rule pin");
 	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
-	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(initialText);
+	await page.getByRole("textbox", { name: "Comment on the page" }).fill(initialText);
 	await expect(page.locator("#draft-status")).toHaveText("Draft saved privately.");
 	await closeReview(page);
 }
@@ -314,7 +314,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(items.nth(2)).toContainText("example<id>");
 			await expect(submitted.locator("b, em, id")).toHaveCount(0);
 			await expect(page.locator("script, iframe")).toHaveCount(0);
-			await expect(page.getByRole("button", { name: "Pick element" })).toHaveCount(0);
+			await expect(page.getByRole("button", { name: "Point on page" })).toHaveCount(0);
 			await expect(page.getByRole("textbox", { name: "Whole-document comment" })).toBeEnabled();
 			await expect(page.locator("body")).not.toContainText("Private notes");
 			terminal.send("\u001B");

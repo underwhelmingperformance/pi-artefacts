@@ -28,12 +28,12 @@ test("reads a reply to a sent question from the next version", smoke, async ({ p
 	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 	await pairPreview(page, terminal);
 	const question = "Has the timetable changed?";
-	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(question);
-	await submitComment(page, page.getByRole("button", { name: "Add comment" }), question);
-	await page.getByText("Review and send", { exact: true }).click();
+	await page.getByRole("textbox", { name: "Comment on the page" }).fill(question);
+	await submitComment(page, page.getByRole("button", { name: "Keep private" }), question);
+	await page.getByText("Comments", { exact: true }).click();
 	await page.getByRole("checkbox", { name: "Select comment 1", exact: true }).check();
 	await page.getByRole("button", { name: "Share selected…" }).click();
-	await page.getByRole("button", { name: "Send for later", exact: true }).click();
+	await page.getByRole("button", { name: "Send only", exact: true }).click();
 	await expect(page.locator("#comment-status")).toContainText("Comments sent to Pi.");
 
 	const text = "Yes, the weekend times have changed.";
@@ -249,7 +249,7 @@ async function publishTargetlessPreview(
 ) {
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
 	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
-	const pick = page.getByRole("button", { name: "Pick element", exact: true, includeHidden: true });
+	const pick = page.getByRole("button", { name: "Point on page", exact: true, includeHidden: true });
 	const note = "Keep the closed path comment readable.";
 	await openPreview(page, terminal);
 	await pick.click();
@@ -338,7 +338,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(page.getByRole("button", { name: "Limited source-derived preview", exact: true })).toBeDisabled();
 		await page.locator("#comments > summary").click();
 		await pairPreview(page, terminal);
-		await expect(page.getByText("No comments submitted.")).toBeVisible();
+		await expect(page.getByText("No comments yet.")).toBeVisible();
 		await expect(page.locator("#earlier-pins")).toHaveCount(0);
 		await closeReview(page);
 		await terminal.quit();
@@ -379,10 +379,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		try {
 			const summary = page.locator("#comments > summary");
 			const earlier = page.locator("#earlier-pins");
-			const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
-			const add = page.getByRole("button", { name: "Add comment" });
-			const pick = page.getByRole("button", { name: "Pick element", exact: true });
-			const items = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
+			const editor = page.getByRole("textbox", { name: "Comment on the page" });
+			const add = page.getByRole("button", { name: "Keep private" });
+			const pick = page.getByRole("button", { name: "Point on page", exact: true });
+			const items = page.getByRole("list", { name: "Saved comments" }).getByRole("listitem");
 			const status = page.locator("#comment-status");
 			const expectAdd = async (text: string, code: 200 | 400) => {
 				const completed = page.waitForResponse((response) => {
@@ -403,7 +403,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 					await expect(editor).toHaveValue(text);
 				} else {
 					expect(await response.json()).toMatchObject({ kind: "page", saved: true });
-					await expect(status).toHaveText("Comment added locally");
+					await expect(status).toHaveText("Saved privately. Not sent to Pi.");
 					await expect(page.locator("#comment-composer")).toBeHidden();
 					await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 					await expect(editor).toHaveValue("");
@@ -425,7 +425,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(items).toHaveCount(0);
 			await editor.fill("Before opening Earlier.");
 			await expectAdd("Before opening Earlier.", 200);
-			await expect(items).toHaveText(["Before opening Earlier."]);
+			await expect(items).toHaveText(["Before opening Earlier.Ask Pi…"]);
 			expect(earlierRequests, "selected controls must not fetch history").toBe(0);
 
 			holdExplicit = true;
@@ -439,13 +439,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(pick).toHaveAttribute("aria-pressed", "false");
 			await expect(add).toBeEnabled();
 			await expectAdd("\t", 400);
-			await expect(items).toHaveText(["Before opening Earlier."]);
+			await expect(items).toHaveText(["Before opening Earlier.Ask Pi…"]);
 			const draft = "Keep this route step-free.";
 			await editor.fill("");
 			await page.keyboard.type(draft);
 			await expect(editor).toHaveValue(draft);
 			await expectAdd(draft, 200);
-			await expect(items).toHaveText([draft, "Before opening Earlier."]);
+			await expect(items).toHaveText([`${draft}Ask Pi…`, "Before opening Earlier.Ask Pi…"]);
 			release.resolve();
 			await expect(earlier.getByRole("status")).toHaveText("No comments in checked history.");
 			await expect(editor).toBeFocused();
@@ -472,8 +472,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const comments = page.locator("#comments > summary");
 		const historyStatus = page.locator("#earlier-pins-status");
 		const historyRows = page.locator("#earlier-pins li");
-		const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
-		const add = page.getByRole("button", { name: "Add comment", exact: true });
+		const editor = page.getByRole("textbox", { name: "Comment on the page" });
+		const add = page.getByRole("button", { name: "Keep private", exact: true });
 		const openComments = async () => {
 			const [refreshed] = await Promise.all([
 				page.waitForResponse((response) => isCommentAction(response.request(), "read")),
@@ -547,7 +547,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				expect(await saved.json()).toMatchObject({ kind: "page", saved: true });
 				await expect(page.locator("#comment-composer")).toBeHidden();
 				await expect(comments).toBeFocused();
-				await expect(page.locator("#submitted-annotations li")).toHaveText([draft]);
+				await expect(page.locator("#submitted-annotations li")).toHaveText([`${draft}Ask Pi…`]);
 				expect(additions).toStrictEqual([draft]);
 				expect(views).toHaveLength(1);
 				expect(failed).toStrictEqual([]);
@@ -590,7 +590,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await openPreview(page, terminal);
 		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 		await pairPreview(page, terminal);
-		const add = page.getByRole("button", { name: "Add comment", exact: true });
+		const add = page.getByRole("button", { name: "Keep private", exact: true });
 		const pane = page.locator("#earlier-pins");
 		await page.locator("#comments > summary").click();
 		await expect(add).toBeEnabled();
@@ -752,7 +752,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await publishLaterPreview(terminal, 2);
 		await openPreview(page, terminal);
 		const whole = page.getByRole("button", { name: "Whole artefact", exact: true });
-		const add = page.getByRole("button", { name: "Add comment", exact: true });
+		const add = page.getByRole("button", { name: "Keep private", exact: true });
 		const comments = page.locator("#comments > summary");
 		const pane = page.locator("#earlier-pins");
 		const earlier = pane.locator("summary");
@@ -850,10 +850,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await openPreview(page, terminal);
 		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 		await pairPreview(page, terminal);
-		await expect(page.getByRole("button", { name: "Pick element", exact: true })).toBeEnabled();
+		await expect(page.getByRole("button", { name: "Point on page", exact: true })).toBeEnabled();
 		await page.locator("#comments > summary").click();
-		await expect(page.getByText("No comments submitted.")).toBeVisible();
-		await expect(page.getByRole("button", { name: "Add comment" })).toBeEnabled();
+		await expect(page.getByText("No comments yet.")).toBeVisible();
+		await expect(page.getByRole("button", { name: "Keep private" })).toBeEnabled();
 		const root = page.locator("html");
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
 		const admitted = Promise.withResolvers<void>();
@@ -887,8 +887,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const response = await unavailable;
 			expect(response.status()).toBe(404);
 			expect(await response.json()).toStrictEqual({ kind: "error", reason: "unavailable" });
-			await expect(page.locator("#comment-status")).toHaveText("Review ended. Choose Whole artefact to pair again.");
-			await expect(page.getByRole("button", { name: "Add comment" })).toBeDisabled();
+			await expect(page.locator("#comment-status")).toHaveText(
+				"This tab is no longer connected to Pi. Choose Whole artefact to pair again.",
+			);
+			await expect(page.getByRole("button", { name: "Keep private" })).toBeDisabled();
 			const focus = await frame.evaluate((node) => ({
 				keptFrame: document.activeElement === node,
 				shellControl: document.activeElement?.id,
@@ -918,7 +920,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await publishLaterPreview(terminal, 2);
 				await openPreview(page, terminal);
 				const preview = page.getByTitle("Limited source-derived preview", { exact: true });
-				await page.getByRole("button", { name: "Pick element", exact: true }).click();
+				await page.getByRole("button", { name: "Point on page", exact: true }).click();
 				await pairPreview(page, terminal);
 				const selectedNote = "Keep this selected pin until review ends.";
 				await addElementPin(page, preview.contentFrame(), "Harbour walking routes", selectedNote);
@@ -928,7 +930,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 					summary.click(),
 				]);
 				await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
-				await expect(page.getByRole("button", { name: "Add comment" })).toBeEnabled();
+				await expect(page.getByRole("button", { name: "Keep private" })).toBeEnabled();
 				await page.route("**/comments", async (route) => {
 					if (isEarlierRead(route.request())) {
 						admitted.resolve();
@@ -958,7 +960,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				const response = await unavailable;
 				expect(response.status()).toBe(404);
 				expect(await response.json()).toStrictEqual({ kind: "error", reason: "unavailable" });
-				await expect(page.locator("#comment-status")).toHaveText("Review ended. Choose Whole artefact to pair again.");
+				await expect(page.locator("#comment-status")).toHaveText(
+					"This tab is no longer connected to Pi. Choose Whole artefact to pair again.",
+				);
 				await expect(row).toHaveCount(0);
 				await expect(markers).toHaveCount(0);
 				const active = await summary.evaluate((node) =>
@@ -986,14 +990,14 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
 		const preview = frame.contentFrame();
 		await openPreview(page, terminal);
-		await page.getByRole("button", { name: "Pick element", exact: true }).click();
+		await page.getByRole("button", { name: "Point on page", exact: true }).click();
 		await pairPreview(page, terminal);
 		const earlierNote = "Keep the earlier access pin.";
 		await addElementPin(page, preview, "Step-free access", earlierNote);
 		await closeReview(page);
 		await publishLaterPreview(terminal, 2);
 		await openPreview(page, terminal);
-		await page.getByRole("button", { name: "Pick element", exact: true }).click();
+		await page.getByRole("button", { name: "Point on page", exact: true }).click();
 		await pairPreview(page, terminal);
 		const selectedNote = "Keep this selected comment text.";
 		await addElementPin(page, preview, "Harbour walking routes", selectedNote);
@@ -1005,7 +1009,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			page.locator("#comments > summary").click(),
 		]);
 		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
-		await expect(page.getByRole("button", { name: "Add comment" })).toBeEnabled();
+		await expect(page.getByRole("button", { name: "Keep private" })).toBeEnabled();
 		const pane = page.locator("#earlier-pins");
 		await pane.locator("summary").click();
 		await expect(pane.getByText(earlierNote, { exact: true })).toBeVisible();
@@ -1030,20 +1034,16 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			const markers = page.locator("#pin-markers button");
 			await expect(markers).toHaveCount(1);
 			await expect(pane.getByText(earlierNote, { exact: true })).toHaveCount(0);
-			const row = page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem");
+			const row = page.getByRole("list", { name: "Saved comments" }).getByRole("listitem");
 			await expect(row).toContainText(selectedNote);
 			const locate = row.getByRole("button", { name: "Locate Harbour walking routes" });
 			await locate.click();
 			await expect(markers).toBeFocused();
 			await frame.scrollIntoViewIfNeeded();
 			const marker = await markers.elementHandle();
-			const selectedRow = await row.evaluateHandle((item) => {
-				const text = item.firstChild;
-				if (!(text instanceof Text)) {
-					throw new Error("Expected selected comment text");
-				}
-				document.getSelection()?.setBaseAndExtent(text, 0, text, text.length);
-				return item;
+			const selectedRow = await row.elementHandle();
+			await row.getByText(selectedNote, { exact: true }).evaluate((message) => {
+				document.getSelection()?.selectAllChildren(message);
 			});
 			try {
 				expect(await page.evaluate(() => document.getSelection()?.toString())).toBe(selectedNote);
@@ -1085,7 +1085,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await preserveEarlierSelectionDuringSelectedRead(
 			page,
 			summary,
-			page.getByRole("list", { name: "Submitted annotations" }).getByRole("listitem"),
+			page.getByRole("list", { name: "Saved comments" }).getByRole("listitem"),
 			pane.getByText(earlierNote, { exact: true }),
 			earlierNote,
 		);
@@ -1136,7 +1136,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const pane = page.locator("#earlier-pins");
 		const pager = pane.getByRole("button");
 		const status = pane.getByRole("status");
-		const editor = page.getByRole("textbox", { name: "Whole-artefact comment" });
+		const editor = page.getByRole("textbox", { name: "Comment on the page" });
 		const empty = "No comments in this part of checked history.";
 		const exchangePage = async (
 			activate: () => Promise<void>,
@@ -1245,7 +1245,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 
 			const draft = "Keep this selected draft after Earlier paging.";
 			await editor.fill(draft);
-			const add = page.getByRole("button", { name: "Add comment", exact: true });
+			const add = page.getByRole("button", { name: "Keep private", exact: true });
 			await add.focus();
 			const afterRestart = await exchangePage(
 				() => clickPagerWithoutFocusing(pager),
@@ -1273,7 +1273,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				},
 			);
 			expect(expired).toMatchObject({ cursor: restartedNext.cursor, view: restarted.view });
-			await expect(page.locator("#comment-status")).toHaveText("Review ended. Choose Whole artefact to pair again.");
+			await expect(page.locator("#comment-status")).toHaveText(
+				"This tab is no longer connected to Pi. Choose Whole artefact to pair again.",
+			);
 			await expect(pane).toHaveJSProperty("open", false);
 			await expect(editor).toBeFocused();
 			await expect(editor).toHaveValue(draft);
@@ -1292,12 +1294,12 @@ test("collapsing earlier comments leaves the current comment and its marker usab
 	await holdFrameGeometry(page);
 	await publishLaterPreview(terminal, 2);
 	await openPreview(page, terminal);
-	await page.getByRole("button", { name: "Pick element" }).click();
+	await page.getByRole("button", { name: "Point on page" }).click();
 	await pairPreview(page, terminal);
 	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 	await addElementPin(page, frame, "Ferry times", "Check the new sailings.");
 	await page.locator("#comments > summary").click();
-	const selected = page.getByRole("list", { name: "Submitted annotations" });
+	const selected = page.getByRole("list", { name: "Saved comments" });
 	const locate = selected.getByRole("button", { name: "Locate Ferry times" });
 	await expect(locate).toBeEnabled();
 	const disclosure = page.getByText("Earlier comments", { exact: true });
@@ -1358,7 +1360,7 @@ test("keeps marker focus when earlier comments and an added comment arrive befor
 	await holdFrameGeometry(page);
 	await publishLaterPreview(terminal, 2);
 	await openPreview(page, terminal);
-	await page.getByRole("button", { name: "Pick element" }).click();
+	await page.getByRole("button", { name: "Point on page" }).click();
 	await pairPreview(page, terminal);
 	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 	await addElementPin(page, frame, "New route", "Check this route.");
@@ -1368,7 +1370,7 @@ test("keeps marker focus when earlier comments and an added comment arrive befor
 	await expect(locate).toBeEnabled();
 	await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 	const note = "Review the map.";
-	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(note);
+	await page.getByRole("textbox", { name: "Comment on the page" }).fill(note);
 	const earlier = Promise.withResolvers<void>();
 	const added = Promise.withResolvers<void>();
 	const showEarlier = Promise.withResolvers<void>();
@@ -1390,7 +1392,7 @@ test("keeps marker focus when earlier comments and an added comment arrive befor
 	try {
 		await page.getByText("Earlier comments", { exact: true }).press("Enter");
 		await earlier.promise;
-		await page.getByRole("button", { name: "Add comment" }).click();
+		await page.getByRole("button", { name: "Keep private" }).click();
 		await added.promise;
 		await locate.press("Enter");
 		await expect(marker).toBeFocused();
@@ -1418,7 +1420,7 @@ test("moving an earlier pin out of a group clears the highlight for both comment
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
 	await publishLaterPreview(terminal, 2);
 	await openPreview(page, terminal);
-	await page.getByRole("button", { name: "Pick element" }).click();
+	await page.getByRole("button", { name: "Point on page" }).click();
 	await pairPreview(page, terminal);
 	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 	await addElementPin(page, frame, "Ferry times", "Check the new sailings.");
@@ -1446,7 +1448,7 @@ test("reopening earlier comments preserves the highlighted group of current comm
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
 	await publishLaterPreview(terminal, 2);
 	await openPreview(page, terminal);
-	await page.getByRole("button", { name: "Pick element" }).click();
+	await page.getByRole("button", { name: "Point on page" }).click();
 	await pairPreview(page, terminal);
 	const frame = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 	await addElementPin(page, frame, "New route", "Check this route.");

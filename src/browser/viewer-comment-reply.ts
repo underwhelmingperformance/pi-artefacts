@@ -219,6 +219,9 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 	if (comments === undefined) {
 		return undefined;
 	}
+	const addedAnnotationId = comments.find(
+		(row) => row.annotationId === value["addedAnnotationId"] && !row.feedback,
+	)?.annotationId;
 	const page: CommentPage = {
 		kind,
 		capability,
@@ -227,6 +230,7 @@ export function decodeCommentReply(value: unknown, accept?: AcceptPoint): Select
 		comments,
 		...(cursor === undefined ? {} : { cursor }),
 		...(saved === true ? { saved } : {}),
+		...(saved === true && canSend === true && addedAnnotationId !== undefined ? { addedAnnotationId } : {}),
 		...(canSend === true ? { canSend } : {}),
 		...(destination === undefined ? {} : { destination }),
 		...(newest === true ? { newest } : {}),

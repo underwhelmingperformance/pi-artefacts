@@ -78,6 +78,17 @@ describe(transformReviewRendition, () => {
 		{ path: "other.png", mediaType: "image/png", data: changedImage },
 	];
 
+	it("distinguishes an image from the block that contains it", async () => {
+		const description = "The Moon covers part of the Sun, leaving a bright crescent.";
+		const input = publishedPreviewFixture(`<div><img alt="${description}" src="pixel.png"></div>`, assets);
+		const { targets } = await transformReviewRendition(input);
+		assert.ok(targets);
+		expect(Array.from(targets.values(), (target) => target.label)).toStrictEqual([
+			description,
+			`Image · ${description}`,
+		]);
+	});
+
 	const images = [
 		{ path: "other.png", bytes: data, status: "ambiguous" },
 		{ path: "pixel.png", bytes: changedImage, status: "ambiguous" },

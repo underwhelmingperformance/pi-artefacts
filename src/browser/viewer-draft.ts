@@ -38,7 +38,7 @@ function contentOf({ draft }: DraftSnapshot): DraftContent {
 	return { userComment: draft.userComment, target: draft.target };
 }
 
-function sameTarget(left: ViewerDraftTarget, right: ViewerDraftTarget): boolean {
+export function sameTarget(left: ViewerDraftTarget, right: ViewerDraftTarget): boolean {
 	switch (left.kind) {
 		case "pin": {
 			return (

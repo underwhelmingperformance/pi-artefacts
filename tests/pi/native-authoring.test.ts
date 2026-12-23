@@ -1086,7 +1086,7 @@ describe("native Pi authoring", () => {
 				"/artefacts-review edits a private draft.",
 				"/artefacts-review discard asks before discarding a private draft.",
 				"/artefacts-review annotate adds a private comment on the whole page.",
-				"Ask Pi requests a reply. Send for later shares without asking for a reply.",
+				"Choose Ask Pi for a reply now or Send only to add context.",
 			].join("\n"),
 			options: ["Back to tasks", "Close help"],
 		};
@@ -2170,7 +2170,7 @@ describe("native Pi authoring", () => {
 				source: page.includes("Static review source"),
 				preview: page.includes(">Preview</button>"),
 				wholeArtefact: page.includes(">Whole artefact</button>"),
-				pickElement: page.includes(">Pick element</button>"),
+				pickElement: page.includes(">Point on page</button>"),
 				comments: page.includes(">Comments</summary>"),
 			}).toStrictEqual({
 				status: 200,

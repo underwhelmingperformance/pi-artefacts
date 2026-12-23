@@ -56,7 +56,7 @@ const tasks = [
 			"/artefacts-review edits a private draft.",
 			"/artefacts-review discard asks before discarding a private draft.",
 			"/artefacts-review annotate adds a private comment on the whole page.",
-			"Ask Pi requests a reply. Send for later shares without asking for a reply.",
+			"Choose Ask Pi for a reply now or Send only to add context.",
 		],
 	},
 	{

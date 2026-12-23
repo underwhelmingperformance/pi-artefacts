@@ -183,36 +183,36 @@ async function pair(camera = review, tab = page) {
 	const paired = nextFrame("Browser paired.");
 	pi.screen.input("\r");
 	await paired();
-	await camera.click(tab.getByRole("button", { name: "Continue review", exact: true }), "Continue in the paired tab.");
+	await camera.click(
+		tab.getByRole("button", { name: "Continue in this tab", exact: true }),
+		"Continue in the paired tab.",
+	);
 }
 await pair();
 const privateNote = "Try a lunar eclipse next.";
-const question = "What is the corona? Why can’t I usually see it?";
+const question = "Why can’t I see the corona around this crescent?";
 const answer =
-	"The corona is the Sun’s faint outer atmosphere. At totality the Moon blocks the much brighter disc, so the corona becomes visible.";
-async function saveComment(label: string, text: string, caption: string) {
-	await page.getByRole("textbox", { name: label }).fill(text);
-	await page.locator("#draft-status").filter({ hasText: "Draft saved privately." }).waitFor();
-	await review.show(caption, 35);
-	await review.click(button("Add comment"), "Save the comment locally.");
-	await page.locator("#comment-status").filter({ hasText: "Comment added locally" }).waitFor();
-	await expect(page.locator("#comment-composer")).toBeHidden();
-}
-await saveComment("Whole-artefact comment", privateNote, "Keep an idea for later.");
-await review.click(button("Pick element"), "Choose the sentence to discuss.");
+	"The bright crescent hides the Sun’s faint outer atmosphere, the corona. At totality the Moon blocks the entire disc, so the corona becomes visible.";
+await page.getByRole("textbox", { name: "Comment on the page" }).fill(privateNote);
+await page.locator("#draft-status").filter({ hasText: "Draft saved privately." }).waitFor();
+await review.show("Keep an idea for later.", 35);
+await review.click(button("Keep private"), "Save a note without sending it to Pi.");
+await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
+await expect(page.locator("#comment-composer")).toBeHidden();
+await review.click(button("Point on page"), "Choose a detail in the diagram.");
 await page.getByRole("status", { name: "Element picker" }).filter({ hasText: "Keyboard:" }).waitFor();
-await review.click(preview.getByText("The Moon passes between", { exact: false }), "Pin a comment to this sentence.");
-await saveComment("Element comment", question, "Ask about the diagram. The question is still private.");
-await review.click(page.getByText("Review and send", { exact: true }), "Open your two private comments.");
-const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
-await expect(select).not.toBeChecked();
-await expect(page.getByRole("checkbox", { name: "Select comment 2", exact: true })).not.toBeChecked();
-await review.click(select, "Select only the question about the corona.");
-await review.click(button("Share selected…"), "Review the selection before sending.");
-const dialog = page.getByRole("dialog", { name: "Send comments to Pi?" });
+const eclipse = preview.getByRole("img", { name: "The Moon covers part of the Sun, leaving a bright crescent." });
+const crescent = { x: 0.57, y: 0.5 };
+await review.click(eclipse, "Point to the bright crescent.", crescent);
+await page.getByRole("textbox", { name: "Comment on this detail" }).fill(question);
+await page.locator("#draft-status").filter({ hasText: "Draft saved privately." }).waitFor();
+await review.show("Ask about the bright crescent.", 35);
+await review.click(button("Ask Pi…"), "Check what Pi will see.");
+const dialog = page.getByRole("dialog", { name: "Send to Pi?" });
 await expect(dialog).toContainText(question);
 await expect(dialog).not.toContainText(privateNote);
-await review.show("Check the conversation, the passage and your question.", 48);
+await expect(dialog.getByRole("button", { name: "Ask Pi", exact: true })).toBeEnabled();
+await review.show("Check the conversation, the diagram and your question.", 48);
 await pi.ask(
 	async () => {
 		await review.click(dialog.getByRole("button", { name: "Ask Pi", exact: true }), "Ask Pi for a reply.");
@@ -225,7 +225,15 @@ await pi.ask(
 await review.show("Pi has your question. The other note stays private.", 42);
 await review.click(page.getByText("Comments", { exact: true }), "Open Comments to read the reply.");
 await pair();
-await expect(page.getByRole("list", { name: "Submitted annotations" })).toContainText(privateNote);
+await expect(page.getByRole("list", { name: "Saved comments" })).toContainText(privateNote);
+const marker = page.getByRole("button", { name: /^Show comment on Image/u });
+await expect(marker).toBeVisible();
+const pin = await marker.boundingBox();
+const picture = await eclipse.boundingBox();
+assert.ok(pin && picture);
+const horizontal = picture.x + picture.width * crescent.x;
+const vertical = picture.y + picture.height * crescent.y;
+assert.ok(horizontal >= pin.x && horizontal < pin.x + pin.width && vertical >= pin.y && vertical < pin.y + pin.height);
 await review.click(button("Replies"), "Read the reply on the original comment.");
 const thread = page.getByRole("dialog", { name: "Replies from Pi" });
 await expect(thread.locator("blockquote")).toHaveText(question);
@@ -235,8 +243,8 @@ await review.click(
 	thread.getByRole("button", { name: "Close", exact: true }),
 	"Close the reply to return to the comments.",
 );
-await review.click(button("Close review"), "Close the private comments to return to Pi.");
-await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+await review.click(button("Disconnect comments"), "Close the private comments to return to Pi.");
+await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 await review.finish();
 
 const revisions = await record("revisions", page);
@@ -287,8 +295,8 @@ await expect(originalThread.locator("blockquote")).toHaveText(question);
 await expect(originalThread.getByRole("listitem")).toHaveText([answer]);
 await revisions.show("The original question and answer are still available from version 2.", 64, newer);
 await originalThread.getByRole("button", { name: "Close", exact: true }).click();
-await newer.getByRole("button", { name: "Close review" }).click();
-await expect(newer.locator("#comment-status")).toHaveText("Review closed.");
+await newer.getByRole("button", { name: "Disconnect comments" }).click();
+await expect(newer.locator("#comment-status")).toHaveText("Private comments disconnected.");
 await newer.close();
 await revisions.click(button("Exit Follow and return to version 1"), "Exit Follow to return to the original.");
 await preview.getByRole("heading", { name: "A solar eclipse" }).waitFor();

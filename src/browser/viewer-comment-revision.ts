@@ -92,7 +92,7 @@ export function createCommentRevision(host: RevisionHost) {
 		cancel.textContent = kind === "stale" ? "Refresh comments" : "Close";
 		const outcome = uncertain
 			? "The change may have been saved. Check the comment after pairing again."
-			: "Review ended.";
+			: "This tab is no longer connected to Pi.";
 		const reason = kind === "stale" ? "Comments changed." : outcome;
 		message.textContent = reason + (editor.hidden === true ? "" : " Copy your text before closing.");
 		cancel.focus();
@@ -136,7 +136,7 @@ export function createCommentRevision(host: RevisionHost) {
 				: "The comment may have been deleted. Retry to confirm the deletion.";
 		confirm.disabled = false;
 		confirm.textContent = request.action === "edit" ? "Retry save" : "Retry deletion";
-		cancel.textContent = "Close review";
+		cancel.textContent = "Disconnect comments";
 		confirm.focus();
 	}
 
@@ -208,7 +208,7 @@ export function createCommentRevision(host: RevisionHost) {
 							break;
 						}
 						case "pin": {
-							target.textContent = row.locatable ? `Element pin · ${host.pinLabel(row.point)}` : "Element pin";
+							target.textContent = row.locatable ? `Selected detail · ${host.pinLabel(row.point)}` : "Selected detail";
 							break;
 						}
 					}

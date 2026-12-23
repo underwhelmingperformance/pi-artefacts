@@ -42,7 +42,7 @@ example prompt** to start. You can edit the prompt before sending it. For the ec
 show the different phases. Pi can use bundled libraries for diagrams, plots, equations and syntax highlighting.
 
 1. When Pi finishes, type `/artefacts` and select your artefact.
-2. Read the **Preview** in your usual browser or choose **Exact source** to inspect the files. Both leave scripts off.
+2. Read the **Preview** in your usual browser or choose **Source** to inspect the files. Both leave scripts off.
 3. Choose **Run** to try the interactive page. **Close** takes you back to the preview.
 
 Keep the viewer URL private. Anyone who can reach the local viewer with that link can read the files. If the browser
@@ -50,26 +50,30 @@ cannot enforce the network restrictions for **Run**, you can still [read the pre
 
 [viewer]: docs/guide.md#view-run-and-check-a-version
 
-## Give Pi feedback
+## Ask Pi about a detail
 
-Choose **Pick element** to point at a detail, select text to quote a passage or choose **Whole artefact**. When the
-viewer shows a code, press F8 in Pi. Press Enter only if the codes match. If Pi doesn’t offer F8, copy the code from the
-browser, paste it in Pi and press Enter. Choose **Continue review** in the same browser tab.
+Open **Comments**. When a code appears, press F8 in Pi. Press Enter only if the codes match. If F8 is unavailable, enter
+the code at the prompt in Pi. Return to the browser and choose **Continue in this tab**.
 
-**Add comment** saves a private note and closes the editor. Choose **Review and send**, tick the notes you want Pi to
-see and choose **Share selected…**. Check the question, target and conversation. **Ask Pi** requests a reply now. **Send
-for later** adds the comments to that conversation for your next message.
+- For a diagram, choose **Point on page** and click the part that interests you.
+- For a passage, choose **Select text**, highlight the words and choose **Comment on selection**.
+- For a question about the entire page, choose **Whole artefact**.
 
-Watch Pi respond in the terminal. Pair again and open **Comments** to read a saved reply beside the question. If Pi has
-published a revision, look in **Earlier comments**.
+Write your question and choose **Ask Pi…**. Check the conversation, the selection and your words. **Ask Pi** sends the
+question and requests a reply. **Cancel** keeps the note private.
 
-[![Pin a question to a sentence, save it privately and send it to Pi.][review-preview]][review]
+Watch Pi respond in the terminal. To read a saved answer, open **Comments**, reconnect and choose **Replies** beside
+your question. On a newer version, look under **Earlier comments**.
 
-[Watch the review (MP4)][review] · [Drafts, replies and earlier comments][comments]
+Want to think it over? Choose **Keep private**. You can ask Pi about the note later from **Comments**.
+
+[![Ask Pi why the corona disappears outside totality.][review-preview]][review]
+
+[Watch the conversation (MP4)][review] · [Drafts, replies and earlier comments][comments]
 
 [review-preview]: docs/demos/review.webp
 [review]: docs/demos/review.mp4
-[comments]: docs/guide.md#review-a-version-and-send-feedback
+[comments]: docs/guide.md#ask-pi-or-keep-a-private-note
 
 ## Follow revisions
 

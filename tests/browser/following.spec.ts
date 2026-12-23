@@ -196,7 +196,7 @@ test("open the followed version with its own export and comments without replaci
 	await latest.getByText("Export", { exact: true }).click();
 	await expect(latest.getByRole("link", { name: "Download static HTML (version 2)" })).toBeVisible();
 	await latest.getByText("Export", { exact: true }).click();
-	await latest.getByRole("button", { name: "Pick element", exact: true }).click();
+	await latest.getByRole("button", { name: "Point on page", exact: true }).click();
 	await pairPreview(latest, terminal);
 	await closeReview(latest);
 	await latest.close();
@@ -342,7 +342,7 @@ test("Escape closes Follow without cancelling the element picker", async ({ page
 	await using terminal = launchPi("regular", scratch.path, "initial");
 	expect(typeof (await terminal.reply("ready"))).toBe("string");
 	await openPreview(page, terminal);
-	const pick = page.getByRole("button", { name: "Pick element", exact: true });
+	const pick = page.getByRole("button", { name: "Point on page", exact: true });
 	await pick.click();
 	await pairPreview(page, terminal);
 	await pick.click();

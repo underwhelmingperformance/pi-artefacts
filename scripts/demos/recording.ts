@@ -53,11 +53,17 @@ export async function studio(
 			const frame = await visiblePage.screenshot();
 			await capture({ caption, frame: `data:image/png;base64,${frame.toString("base64")}` }, frames);
 		}
-		async function click(target: Readonly<Pick<Locator, "click" | "boundingBox" | "page">>, caption: string) {
-			await target.click({ trial: true });
+		async function click(
+			target: Readonly<Pick<Locator, "click" | "boundingBox" | "page" | "scrollIntoViewIfNeeded">>,
+			caption: string,
+			fraction?: Pick<Point, "x" | "y">,
+		) {
+			// The preview can receive a trial click before Playwright intercepts it.
+			await target.scrollIntoViewIfNeeded();
 			const box = await target.boundingBox();
 			assert.ok(box);
-			const end = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+			const offset = { x: box.width * (fraction?.x ?? 0.5), y: box.height * (fraction?.y ?? 0.5) };
+			const end = { x: box.x + offset.x, y: box.y + offset.y };
 			await show(caption, 6, target.page());
 			await pMap(
 				[0, 0.04, 0.12, 0.24, 0.4, 0.56, 0.72, 0.84, 0.93, 0.98, 1],
@@ -70,7 +76,7 @@ export async function studio(
 			);
 			position = end;
 			await capture({ point: { ...end, click: true } }, 6);
-			await target.click();
+			await target.click(fraction ? { position: offset } : undefined);
 		}
 		async function finish() {
 			if (checkOnly) {

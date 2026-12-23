@@ -67,6 +67,19 @@ describe(decodeCommentReply, () => {
 		expect(decodeCommentReply({ kind: "replies", ...fields })).toBeUndefined();
 	});
 
+	it("identifies the saved comment even when another comment has the same text", () => {
+		const reply = { ...page, canSend: true, addedAnnotationId: pin.annotationId };
+		expect(decodeCommentReply(reply, () => true)).toStrictEqual(reply);
+	});
+
+	it.each([
+		{ addedAnnotationId: page.operation },
+		{ addedAnnotationId: whole.annotationId, saved: undefined },
+		{ addedAnnotationId: pin.annotationId, comments: [whole] },
+	])("rejects an invalid saved comment reference %#", (fields) => {
+		expect(decodeCommentReply({ ...page, canSend: true, ...fields }, () => true)).toBeUndefined();
+	});
+
 	it("accepts a destination only when this page permits sending", () => {
 		const reply = { ...page, canSend: true, destination: "Harbour report" };
 		expect(decodeCommentReply(reply, () => true)).toStrictEqual(reply);

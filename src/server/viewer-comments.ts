@@ -103,7 +103,10 @@ interface ViewerAnnotationSession {
 		authority: DraftRequestAuthority,
 		present: (page: DocumentAnnotationPage) => undefined,
 	) => Promise<DocumentAnnotationPage>;
-	readonly submitDocument: (input: SubmitDocumentAnnotationInput, authority: DraftRequestAuthority) => Promise<unknown>;
+	readonly submitDocument: (
+		input: SubmitDocumentAnnotationInput,
+		authority: DraftRequestAuthority,
+	) => Promise<ReviewReceipt>;
 	readonly reviseDocument: (
 		input: ReviseDocumentAnnotationInput,
 		authority: DraftRequestAuthority,
@@ -1111,10 +1114,12 @@ class PairedViewerComments {
 		}
 		if (input.action === "add" || input.action === "edit" || input.action === "delete") {
 			const response = await this.#submit(session, input, authority);
-			if (response !== undefined) {
+			if ("status" in response) {
 				await exchange.respond(response, authority.signal);
 				return;
 			}
+			await this.#page(exchange, session, authority, input, response);
+			return;
 		}
 		if (input.action === "check") {
 			await this.#deliverBound(exchange, session, authority, () => {
@@ -1662,7 +1667,7 @@ class PairedViewerComments {
 		session: ViewerAnnotationSession,
 		input: SubmissionInput,
 		authority: DraftRequestAuthority,
-	): Promise<PreviewResponse | undefined> {
+	): Promise<PreviewResponse | ReviewReceipt> {
 		const requested = this.#submission(input);
 		if (requested === undefined) {
 			return invalid;
@@ -1700,7 +1705,7 @@ class PairedViewerComments {
 			return stale;
 		}
 		try {
-			await ("action" in requested
+			return await ("action" in requested
 				? session.reviseDocument(requested, authority)
 				: session.submitDocument(requested, authority));
 		} catch (error) {
@@ -1714,21 +1719,20 @@ class PairedViewerComments {
 			}
 			return unverified;
 		}
-		return undefined;
 	}
 
 	async #replay(
 		session: ViewerAnnotationSession,
 		input: DocumentSubmission,
 		authority: DraftRequestAuthority,
-	): Promise<PreviewResponse | undefined> {
+	): Promise<PreviewResponse | ReviewReceipt> {
 		try {
 			const replay =
 				"action" in input
 					? await session.replayDocumentRevision(input, authority)
 					: await session.replayDocument(input, authority);
 			authority.requireCurrent();
-			return replay === undefined ? attemptUnavailable : undefined;
+			return replay ?? attemptUnavailable;
 		} catch (error) {
 			if (reviewConflict(error, "binding")) {
 				throw error;
@@ -1743,6 +1747,7 @@ class PairedViewerComments {
 		session: ViewerAnnotationSession,
 		authority: DraftRequestAuthority,
 		input: SubmissionInput | Extract<AdmittedInput, { readonly action: "pair" | "read" }>,
+		receipt?: ReviewReceipt,
 	): Promise<void> {
 		let delivery: Promise<void> | undefined = undefined;
 		let newest = false;
@@ -1797,6 +1802,14 @@ class PairedViewerComments {
 				return { ...row, kind };
 			});
 			const destination = session.canSend ? session.destination : undefined;
+			const addedAnnotationId =
+				input.action === "add" &&
+				session.canSend &&
+				receipt?.operationId === input.operation &&
+				receipt.revision === page.revision &&
+				comments.some((row) => row.annotationId === receipt.annotationId && !row.feedback)
+					? receipt.annotationId
+					: undefined;
 			delivery = deliver({
 				kind: "page",
 				capability: this.#pairing.decision,
@@ -1807,6 +1820,7 @@ class PairedViewerComments {
 				comments,
 				...(page.nextCursor === undefined ? {} : { cursor: page.nextCursor }),
 				...(saved ? { saved: true } : {}),
+				...(addedAnnotationId === undefined ? {} : { addedAnnotationId }),
 				...(newest ? { newest: true } : {}),
 			});
 		};

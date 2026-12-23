@@ -33,7 +33,7 @@ test("locates an annotated data point inside a collapsed chart", smoke, async ({
 	await expect(target).toBeHidden();
 	await summary.press("Enter");
 	await expect(target).toBeVisible();
-	await page.getByRole("button", { name: "Pick element", exact: true }).click();
+	await page.getByRole("button", { name: "Point on page", exact: true }).click();
 	await pairPreview(page, terminal);
 	const note = "Check the morning count.";
 	await addElementPin(page, preview, "Station inbound 55", note);
@@ -114,7 +114,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "pin-layout");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -122,14 +122,14 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await frame.evaluate((node) => {
 			node.style.height = "420px";
 		});
-		const composer = page.getByRole("region", { name: "Element pin" });
+		const composer = page.getByRole("region", { name: "Selected detail" });
 		const addPin = async (offsetY: number, comment: string) => {
 			await pick.click();
 			await expect(heading).toBeFocused();
 			await heading.click({ position: { x: 70, y: offsetY } });
 			await composer.getByRole("textbox").fill(comment);
-			await composer.getByRole("button", { name: "Add comment" }).click();
-			await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+			await composer.getByRole("button", { name: "Keep private" }).click();
+			await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
 		};
 		await addPin(24, "Lower point");
 		await addPin(6, "Upper point");
@@ -267,8 +267,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await page.bringToFront();
 		}
 		await page.setViewportSize({ width: 800, height: 600 });
-		await page.getByRole("button", { name: "Close review" }).press("Enter");
-		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await page.getByRole("button", { name: "Disconnect comments" }).press("Enter");
+		await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		await terminal.quit();
 	});
 
@@ -277,7 +277,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "initial");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -355,7 +355,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 700, height: 280 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -404,10 +404,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		const selectedTop = frameTop + selected.top;
 		expect(selectedTop).toBeLessThan(0);
 		await page.keyboard.press("Enter");
-		await expect(page.getByRole("region", { name: "Element pin" })).toContainText("Q1");
-		await page.getByRole("textbox", { name: "Element comment" }).fill("Visible part of Q1");
+		await expect(page.getByRole("region", { name: "Selected detail" })).toContainText("Q1");
+		await page.getByRole("textbox", { name: "Comment on this detail" }).fill("Visible part of Q1");
 		const add = page.waitForRequest((request) => isCommentAction(request, "add"));
-		await page.getByRole("button", { name: "Add comment" }).click();
+		await page.getByRole("button", { name: "Keep private" }).click();
 		const request = await add;
 		const pin: unknown = JSON.parse(new URLSearchParams(request.postData() ?? "").get("pin") ?? "null");
 		assert.ok(typeof pin === "object" && pin && "position" in pin);
@@ -415,7 +415,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof position === "object" && position && "y" in position && typeof position.y === "number");
 		const bottom = selectedTop + selected.height;
 		expect(selectedTop + selected.height * position.y).toBeCloseTo(bottom / 2, 0);
-		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+		await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
 		await closeReview(page);
 		await terminal.quit();
 	});
@@ -480,7 +480,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			assert.ok(typeof (await terminal.reply("ready")) === "string");
 			await page.setViewportSize({ width: 650, height: 320 });
 			await openPreview(page, terminal);
-			const pick = page.getByRole("button", { name: "Pick element", exact: true });
+			const pick = page.getByRole("button", { name: "Point on page", exact: true });
 			await pick.click();
 			await pairPreview(page, terminal);
 			const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -543,7 +543,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(status).toHaveText("Keyboard: First target");
 			await page.keyboard.press("Enter");
 			await expect(page.locator("html")).toHaveAttribute("data-pick-dispatched", "");
-			const composer = page.getByRole("region", { name: "Element pin" });
+			const composer = page.getByRole("region", { name: "Selected detail" });
 			if (admits) {
 				await expect(composer, "the returned geometry must accept the existing proposal").toContainText("First target");
 				await expect(composer.getByRole("textbox")).toBeFocused();
@@ -553,8 +553,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				await expect(composer).toBeHidden();
 			}
 			await inside.evaluate(() => dispatchEvent(new Event("release-clip")));
-			await page.getByRole("button", { name: "Close review" }).press("Enter");
-			await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+			await page.getByRole("button", { name: "Disconnect comments" }).press("Enter");
+			await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 			await terminal.quit();
 		});
 	}
@@ -706,7 +706,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				const viewportWidth = narrowPinch || restoresFrame ? 320 : defaultWidth;
 				await page.setViewportSize({ width: viewportWidth, height: viewportHeight });
 				await openPreview(page, terminal);
-				const pick = page.getByRole("button", { name: "Pick element", exact: true });
+				const pick = page.getByRole("button", { name: "Point on page", exact: true });
 				await pick.click();
 				await pairPreview(page, terminal);
 				const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -752,7 +752,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 					}
 				});
 				const retry = "Select the element again when it’s visible in the preview.";
-				const composer = page.getByRole("region", { name: "Element pin" });
+				const composer = page.getByRole("region", { name: "Selected detail" });
 				const expectAdvisoryOnly = async () => {
 					await expect(pick).toHaveAttribute("aria-pressed", "true");
 					await expect(composer).toBeHidden();
@@ -1400,7 +1400,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "pin-layout");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		await pick.click();
@@ -1420,7 +1420,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(root).toHaveAttribute("data-held-targets", "2");
 		await expect(pick).toHaveAttribute("aria-pressed", "true");
 		await root.evaluate(() => dispatchEvent(new Event("release-select-pair")));
-		const composer = page.getByRole("region", { name: "Element pin" });
+		const composer = page.getByRole("region", { name: "Selected detail" });
 		await expect(composer).toContainText("First target");
 		await expect(composer.getByRole("textbox")).toBeFocused();
 		await closeReview(page);
@@ -1434,7 +1434,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 650, height: 320 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -1484,11 +1484,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		expect(revisions.fresh).toBe(revisions.ack);
 		await expect(pick).toHaveAttribute("aria-pressed", "true");
 		await root.evaluate(() => dispatchEvent(new Event("release-select-stream")));
-		const composer = page.getByRole("region", { name: "Element pin" });
+		const composer = page.getByRole("region", { name: "Selected detail" });
 		await expect(composer, "the old-clip proposal must not swallow the new one").toContainText("Q1");
 		await expect(composer.getByRole("textbox")).toBeFocused();
-		await page.getByRole("button", { name: "Close review" }).press("Enter");
-		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await page.getByRole("button", { name: "Disconnect comments" }).press("Enter");
+		await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		await terminal.quit();
 	});
 
@@ -1499,7 +1499,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 650, height: 320 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -1566,9 +1566,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			picking: "true",
 			retry: expect.stringContaining("Select the element again when it’s visible in the preview."),
 		});
-		await expect(page.getByRole("region", { name: "Element pin" })).toBeHidden();
-		await page.getByRole("button", { name: "Close review" }).press("Enter");
-		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await expect(page.getByRole("region", { name: "Selected detail" })).toBeHidden();
+		await page.getByRole("button", { name: "Disconnect comments" }).press("Enter");
+		await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		await terminal.quit();
 	});
 
@@ -1638,7 +1638,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 650, height: 320 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -1701,8 +1701,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await drainViewportMessages("test-viewport-drain-released");
 		await expect(inside).toHaveAttribute("data-viewport-origins", JSON.stringify([first, latest]));
 		await expect(pick).toHaveAttribute("aria-pressed", "true");
-		await page.getByRole("button", { name: "Close review" }).press("Enter");
-		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await page.getByRole("button", { name: "Disconnect comments" }).press("Enter");
+		await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		await terminal.quit();
 	});
 
@@ -1755,7 +1755,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 650, height: 320 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -1781,7 +1781,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(root).toHaveAttribute("data-pick-dispatched", "");
 		await expect(root).not.toHaveAttribute("data-selection-held");
 		await expect(pick).toHaveAttribute("aria-pressed", "true");
-		const composer = page.getByRole("region", { name: "Element pin" });
+		const composer = page.getByRole("region", { name: "Selected detail" });
 		await expect(composer).toBeHidden();
 		await first.evaluate((_, top) => {
 			window.scrollTo({ top, behavior: "instant" });
@@ -1842,7 +1842,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 650, height: 320 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -1904,9 +1904,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(first).not.toBeInViewport();
 		await expect(pick).toHaveAttribute("aria-pressed", "true");
 		await expect(status).toContainText("Select the element again when it’s visible in the preview.");
-		await expect(page.getByRole("region", { name: "Element pin" })).toBeHidden();
-		await page.getByRole("button", { name: "Close review" }).press("Enter");
-		await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+		await expect(page.getByRole("region", { name: "Selected detail" })).toBeHidden();
+		await page.getByRole("button", { name: "Disconnect comments" }).press("Enter");
+		await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		await terminal.quit();
 	});
 
@@ -1916,7 +1916,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 650, height: 320 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -1961,7 +1961,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await release.promise;
 			await route.continue();
 		});
-		const composer = page.getByRole("region", { name: "Element pin" });
+		const composer = page.getByRole("region", { name: "Selected detail" });
 		try {
 			await page.keyboard.press("Enter");
 			await requested.promise;
@@ -1992,7 +1992,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 520, height: 600 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
@@ -2030,11 +2030,11 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect.soft(indication).toBeInViewport();
 		await expect.soft(indication).toHaveCSS("border-top-style", "solid");
 		await page.keyboard.press("Enter");
-		const editor = page.getByRole("textbox", { name: "Element comment" });
+		const editor = page.getByRole("textbox", { name: "Comment on this detail" });
 		await expect(editor).toBeFocused();
 		await editor.fill("Inside the visible cell");
 		const add = page.waitForRequest((request) => isCommentAction(request, "add"));
-		await page.getByRole("button", { name: "Add comment" }).click();
+		await page.getByRole("button", { name: "Keep private" }).click();
 		const request = await add;
 		const pin: unknown = JSON.parse(new URLSearchParams(request.postData() ?? "").get("pin") ?? "null");
 		assert.ok(typeof pin === "object" && pin && "position" in pin);
@@ -2043,7 +2043,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof position.x === "number" && typeof position.y === "number");
 		expect(geometry.x + geometry.width * position.x).toBeCloseTo((geometry.left + geometry.right) / 2, 0);
 		expect(geometry.y + geometry.height * position.y).toBeCloseTo(geometry.bottom / 2, 0);
-		await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
+		await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
 		await closeReview(page);
 		await terminal.quit();
 	});
@@ -2067,7 +2067,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "pin-layout");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
@@ -2094,8 +2094,8 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await page.mouse.up();
 		await expect(preview.locator("html")).toHaveAttribute("data-click-target", "SECTION");
 		await expect
-			.soft(page.getByRole("textbox", { name: "Element comment" }))
-			.toHaveAccessibleDescription(/^Target [1-9][0-9]* Release target$/u);
+			.soft(page.getByRole("textbox", { name: "Comment on this detail" }))
+			.toHaveAccessibleDescription("Release target");
 		await closeReview(page);
 		await terminal.quit();
 	});
@@ -2128,15 +2128,15 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		];
 		const expected = [policy, "no-store", "no-referrer", "nosniff", "text/html; charset=utf-8"];
 		expect(await Promise.all(headers.map((name) => embedded.headerValue(name)))).toStrictEqual(expected);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		await expect(pick).toBeEnabled();
 		await pick.press("Enter");
 		await expect(target).toBeFocused();
 		await page.keyboard.press("Enter");
-		await expect(page.getByRole("textbox", { name: "Element comment" })).toHaveAccessibleDescription(
-			/^Target [1-9][0-9]* Demo report$/u,
+		await expect(page.getByRole("textbox", { name: "Comment on this detail" })).toHaveAccessibleDescription(
+			"Demo report",
 		);
 
 		const direct = await context.newPage();
@@ -2168,7 +2168,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 450, height: 360 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await page.getByRole("button", { name: "Whole artefact", exact: true }).click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -2217,7 +2217,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(q1).toBeFocused();
 		await expect(q1).toHaveCSS("outline-style", "solid");
 		await page.keyboard.press("Enter");
-		await expect(page.getByRole("region", { name: "Element pin" })).toContainText("Q1");
+		await expect(page.getByRole("region", { name: "Selected detail" })).toContainText("Q1");
 		await closeReview(page);
 		await terminal.quit();
 	});
@@ -2227,7 +2227,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "pin-layout");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -2243,10 +2243,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(initial !== null);
 		const fractions = { x: point.x / initial.width, y: point.y / initial.height };
 		await cell.click({ position: point });
-		const composer = page.getByRole("region", { name: "Element pin" });
-		await composer.getByRole("textbox", { name: "Element comment" }).fill("At the start of this cell");
-		await composer.getByRole("button", { name: "Add comment" }).click();
-		await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
+		const composer = page.getByRole("region", { name: "Selected detail" });
+		await composer.getByRole("textbox", { name: "Comment on this detail" }).fill("At the start of this cell");
+		await composer.getByRole("button", { name: "Keep private" }).click();
+		await expect(page.getByText("Saved privately. Not sent to Pi.", { exact: true })).toBeVisible();
 		await closeReview(page);
 		await openPreview(page, terminal);
 		await page.getByText("Comments", { exact: true }).click();
@@ -2300,7 +2300,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await page.setViewportSize({ width: 420, height: 600 });
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
@@ -2331,10 +2331,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		});
 		expect(centre).toBeGreaterThan(right);
 		await page.keyboard.press("Enter");
-		const composer = page.getByRole("region", { name: "Element pin" });
-		await composer.getByRole("textbox", { name: "Element comment" }).fill("Visible point on a wide cell");
-		await composer.getByRole("button", { name: "Add comment" }).click();
-		await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
+		const composer = page.getByRole("region", { name: "Selected detail" });
+		await composer.getByRole("textbox", { name: "Comment on this detail" }).fill("Visible point on a wide cell");
+		await composer.getByRole("button", { name: "Keep private" }).click();
+		await expect(page.getByText("Saved privately. Not sent to Pi.", { exact: true })).toBeVisible();
 		await frame.scrollIntoViewIfNeeded();
 		const marker = page.getByRole("button", { name: /^Show comment on Wide target/u });
 		await expect(marker).toBeVisible();
@@ -2350,13 +2350,13 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "pin-layout");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
 		const preview = frame.contentFrame();
 		const target = preview.getByRole("heading", { name: "First target", exact: true });
-		const composer = page.getByRole("region", { name: "Element pin" });
+		const composer = page.getByRole("region", { name: "Selected detail" });
 		const addPin = async (text: string, relativeX?: number) => {
 			await pick.click();
 			await expect(target).toBeFocused();
@@ -2369,9 +2369,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 				}, relativeX);
 				await target.click({ position });
 			}
-			await composer.getByRole("textbox", { name: "Element comment" }).fill(text);
-			await composer.getByRole("button", { name: "Add comment" }).click();
-			await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
+			await composer.getByRole("textbox", { name: "Comment on this detail" }).fill(text);
+			await composer.getByRole("button", { name: "Keep private" }).click();
+			await expect(page.getByText("Saved privately. Not sent to Pi.", { exact: true })).toBeVisible();
 		};
 		await addPin("Coincident pin 1");
 		await addPin("Coincident pin 2");
@@ -2380,7 +2380,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await addPin("Coincident pin 5");
 		await addPin("Coincident pin 6");
 		const details = page.getByText("Comments", { exact: true });
-		const annotations = page.getByRole("list", { name: "Submitted annotations" });
+		const annotations = page.getByRole("list", { name: "Saved comments" });
 		const entry = (text: string) => annotations.getByRole("listitem").filter({ hasText: text });
 		const locate = (text: string) => entry(text).getByRole("button", { name: /^Locate /u });
 		const six = page.getByRole("button", { name: /^Show 6 overlapping pin comments/u });
@@ -2444,7 +2444,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "empty-boxes");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		const whole = page.getByRole("button", { name: "Whole artefact", exact: true });
 		await whole.click();
 		await pairPreview(page, terminal);
@@ -2463,7 +2463,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await status.scrollIntoViewIfNeeded();
 		await expect(status).toBeInViewport({ ratio: 1 });
 		const composer = page.getByRole("region", { name: "Whole artefact" });
-		const editor = composer.getByRole("textbox", { name: "Whole-artefact comment" });
+		const editor = composer.getByRole("textbox", { name: "Comment on the page" });
 		await editor.scrollIntoViewIfNeeded();
 		await expect(editor).toBeInViewport({ ratio: 1 });
 		await page.locator("#comments > summary").click();
@@ -2474,9 +2474,9 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await route.continue();
 		});
 		try {
-			await composer.getByRole("button", { name: "Add comment" }).click();
-			await expect(page.getByText("Comment added locally", { exact: true })).toBeVisible();
-			const close = page.getByRole("button", { name: "Close review" });
+			await composer.getByRole("button", { name: "Keep private" }).click();
+			await expect(page.getByText("Saved privately. Not sent to Pi.", { exact: true })).toBeVisible();
+			const close = page.getByRole("button", { name: "Disconnect comments" });
 			await close.hover();
 			const select = page.getByRole("checkbox", { name: "Select comment 1", exact: true });
 			await expect(select).toBeDisabled();
@@ -2486,7 +2486,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 			await expect(page.locator("#comment-composer")).toBeHidden();
 			await expect(select).toBeEnabled();
 			await page.mouse.click(position.x + position.width / 2, position.y + position.height / 2);
-			await expect(page.locator("#comment-status")).toHaveText("Review closed.");
+			await expect(page.locator("#comment-status")).toHaveText("Private comments disconnected.");
 		} finally {
 			release.resolve();
 		}
@@ -2498,7 +2498,7 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "pin-layout");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
@@ -2533,12 +2533,12 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await using terminal = launchPi(tuiMode, scratch.path, "collapsed-target");
 		assert.ok(typeof (await terminal.reply("ready")) === "string");
 		await openPreview(page, terminal);
-		const pick = page.getByRole("button", { name: "Pick element", exact: true });
+		const pick = page.getByRole("button", { name: "Point on page", exact: true });
 		await pick.click();
 		await pairPreview(page, terminal);
 		await pick.click();
 		const status = page.getByRole("status", { name: "Element picker" });
-		await expect(status).toHaveText("Open a disclosure in Preview, then choose Pick element again.");
+		await expect(status).toHaveText("Open a disclosure in Preview, then choose Point on page again.");
 		await expect(pick).toHaveAttribute("aria-pressed", "false");
 		const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 		const target = preview.getByText("Collapsed and below the fold", { exact: true });
@@ -2547,10 +2547,10 @@ for (const tuiMode of ["regular", "fullscreen"] as const) {
 		await expect(target).toBeVisible();
 		await expect(target).not.toBeInViewport();
 		await pick.click();
-		await expect(status).toContainText("Scroll the preview");
+		await expect(status).toContainText("Scroll to see more.");
 		await expect(pick).toHaveAttribute("aria-pressed", "true");
 		await target.click();
-		await expect(page.getByRole("region", { name: "Element pin" })).toContainText("Collapsed and below the fold");
+		await expect(page.getByRole("region", { name: "Selected detail" })).toContainText("Collapsed and below the fold");
 		await closeReview(page);
 		await terminal.quit();
 	});
@@ -2561,14 +2561,14 @@ test("a centred caption leaves the visible bars available to pick", async ({ pag
 	await using terminal = launchPi("regular", scratch.path, "labelled-bars");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
 	await openPreview(page, terminal);
-	const pick = page.getByRole("button", { name: "Pick element", exact: true });
+	const pick = page.getByRole("button", { name: "Point on page", exact: true });
 	await pick.click();
 	await pairPreview(page, terminal);
 	await pick.click();
 	await expect(pick).toHaveAttribute("aria-pressed", "true");
 	const preview = page.getByTitle("Limited source-derived preview", { exact: true }).contentFrame();
 	await preview.locator("svg").click({ position: { x: 40, y: 40 } });
-	await expect(page.getByRole("region", { name: "Element pin" })).toBeVisible();
+	await expect(page.getByRole("region", { name: "Selected detail" })).toBeVisible();
 	await closeReview(page);
 	await terminal.quit();
 });
@@ -2578,13 +2578,13 @@ test("the keyboard picker skips a covered price", async ({ page }) => {
 	await using terminal = launchPi("regular", scratch.path, "covered-price");
 	assert.ok(typeof (await terminal.reply("ready")) === "string");
 	await openPreview(page, terminal);
-	const pick = page.getByRole("button", { name: "Pick element", exact: true });
+	const pick = page.getByRole("button", { name: "Point on page", exact: true });
 	await pick.click();
 	await pairPreview(page, terminal);
 	await pick.click();
 	await expect(page.getByRole("status", { name: "Element picker" })).toContainText("Keyboard: Current price £29");
 	await page.keyboard.press("Enter");
-	await expect(page.getByRole("region", { name: "Element pin" })).toContainText("Current price £29");
+	await expect(page.getByRole("region", { name: "Selected detail" })).toContainText("Current price £29");
 	await closeReview(page);
 	await terminal.quit();
 });
@@ -2622,24 +2622,36 @@ test("the review opens with the artefact in view on mobile and desktop", smoke, 
 	await terminal.quit();
 });
 
-test("a long comment leaves the preview and source in view beside it", async ({ page }) => {
-	await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-column-"));
-	await using terminal = launchPi("regular", scratch.path, "chart");
-	assert.ok(typeof (await terminal.reply("ready")) === "string");
-	await page.setViewportSize({ width: 1280, height: 800 });
-	await openPreview(page, terminal);
-	await page.getByRole("button", { name: "Whole artefact" }).click();
-	await pairPreview(page, terminal);
-	const note = "Check this count.\n".repeat(150).trimEnd();
-	await page.getByRole("textbox", { name: "Whole-artefact comment" }).fill(note);
-	await submitComment(page, page.getByRole("button", { name: "Add comment" }), note);
-	await expect(page.locator("#comment-status")).toHaveText("Comment added locally");
-	const comments = page.locator("#comments");
-	await comments.locator("summary").first().click();
-	await expect(comments.getByRole("listitem")).toHaveText(note);
-	await expect(page.getByTitle("Limited source-derived preview", { exact: true })).toBeInViewport({ ratio: 0.9 });
-	await page.getByRole("button", { name: "Exact source" }).click();
-	await expect(page.getByRole("region", { name: "Published source" })).toBeInViewport({ ratio: 0.9 });
-	await closeReview(page);
-	await terminal.quit();
-});
+for (const viewport of [
+	{ width: 390, height: 844 },
+	{ width: 1280, height: 800 },
+]) {
+	test(`keeps the preview steady through a long comment at ${viewport.width}px`, async ({ page }) => {
+		await using scratch = await mkdtempDisposable(join(tmpdir(), "artefacts-review-column-"));
+		await using terminal = launchPi("regular", scratch.path, "chart");
+		assert.ok(typeof (await terminal.reply("ready")) === "string");
+		await page.setViewportSize(viewport);
+		await openPreview(page, terminal);
+		await page.getByRole("button", { name: "Whole artefact" }).click();
+		await expect(page.locator("#pairing-code")).toHaveText(/^[a-f0-9]{8}$/u);
+		const frame = page.getByTitle("Limited source-derived preview", { exact: true });
+		const bounds = await frame.boundingBox();
+		assert.ok(bounds);
+		await pairPreview(page, terminal);
+		const note = "Check this count.\n".repeat(150).trimEnd();
+		await page.getByRole("textbox", { name: "Comment on the page" }).fill(note);
+		expect(await frame.boundingBox()).toStrictEqual(bounds);
+		await submitComment(page, page.getByRole("button", { name: "Keep private" }), note);
+		await expect(page.locator("#comment-status")).toHaveText("Saved privately. Not sent to Pi.");
+		expect(await frame.boundingBox()).toStrictEqual(bounds);
+		const comments = page.locator("#comments");
+		await comments.locator("summary").first().click();
+		await expect(comments.getByRole("listitem")).toHaveText(`${note}Ask Pi…`);
+		expect(await frame.boundingBox()).toStrictEqual(bounds);
+		await expect(frame).toBeInViewport({ ratio: 0.9 });
+		await page.getByRole("button", { name: "Exact source" }).click();
+		await expect(page.getByRole("region", { name: "Published source" })).toBeInViewport({ ratio: 0.9 });
+		await closeReview(page);
+		await terminal.quit();
+	});
+}

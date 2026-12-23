@@ -207,6 +207,7 @@ function fixture(
 			revision++;
 		}
 		await Promise.resolve();
+		return { operationId: input.operationId, revision };
 	});
 	const readDraft = vi.fn<Session["read"]>();
 	const earlierDraft = vi.fn<Session["earlierDraft"]>();
@@ -257,7 +258,9 @@ function fixture(
 					...(annotations === undefined ? {} : { earlierAnnotations: annotations }),
 					...quotePlacement,
 					replayDocument: replay,
-					reviseDocument: vi.fn<Session["reviseDocument"]>(),
+					reviseDocument: vi.fn<Session["reviseDocument"]>((input) =>
+						Promise.resolve({ operationId: input.operationId, revision: input.expectedRevision + 1 }),
+					),
 					replayDocumentRevision: vi.fn<Session["replayDocumentRevision"]>(),
 					submitDocument: submit,
 				};
@@ -604,23 +607,47 @@ describe("viewer feedback", () => {
 		};
 	}
 
+	const feedbackPage = {
+		kind: "page",
+		capability,
+		operation,
+		canSend: true,
+		destination: "Harbour review",
+		revision: 4,
+		comments: [
+			{ kind: "document", annotationId: first, comment: "First" },
+			{ kind: "document", annotationId: second, comment: "Second" },
+			{ kind: "document", annotationId: reserved, comment: "Reserved", feedback: pending },
+			{ kind: "document", annotationId: delivered, comment: "Sent", feedback: sent },
+		],
+	};
+
+	it.each([
+		{ revision: 3, added: {} },
+		{ revision: 4, added: { addedAnnotationId: second } },
+	])("identifies a private comment only at its added revision ($revision)", async ({ revision, added }) => {
+		const review = feedbackReview();
+		try {
+			await review.pair();
+			const prior = operationId("0");
+			review.replay.mockResolvedValueOnce({ operationId: prior, revision, annotationId: second });
+			const result = await review.post({
+				action: "add",
+				operation: prior,
+				capability,
+				revision: String(revision - 1),
+				comment: "Second",
+			});
+			expect(result).toStrictEqual({ ...feedbackPage, saved: true, ...added });
+		} finally {
+			await review.viewer.close();
+		}
+	});
+
 	it("reports the feedback batch for each selected comment", async () => {
 		const review = feedbackReview();
 		try {
-			await expect(review.pair()).resolves.toStrictEqual({
-				kind: "page",
-				capability,
-				operation,
-				canSend: true,
-				destination: "Harbour review",
-				revision: 4,
-				comments: [
-					{ kind: "document", annotationId: first, comment: "First" },
-					{ kind: "document", annotationId: second, comment: "Second" },
-					{ kind: "document", annotationId: reserved, comment: "Reserved", feedback: pending },
-					{ kind: "document", annotationId: delivered, comment: "Sent", feedback: sent },
-				],
-			});
+			await expect(review.pair()).resolves.toStrictEqual(feedbackPage);
 		} finally {
 			await review.viewer.close();
 		}
@@ -2043,8 +2070,9 @@ describe("viewer comments", () => {
 			const commit = review.submit.getMockImplementation();
 			assert.ok(commit !== undefined);
 			review.submit.mockImplementationOnce(async (input, authority) => {
-				await commit(input, authority);
+				const receipt = await commit(input, authority);
 				connection.abort();
+				return receipt;
 			});
 			const comment = "A comment about the whole artefact";
 			const add = { action: "add", capability, operation, revision: "0", comment };
