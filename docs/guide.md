@@ -1,96 +1,86 @@
 # Using Pi Artefacts
 
-Start with the [installation instructions][readme]. Run the commands below in the Pi terminal when Pi is idle. You can
-revoke agent access while Pi is busy. Use a saved session for private review and application data.
+[Install Pi Artefacts][readme], then try the eclipse example below. Type commands in Pi between replies. Use a saved
+conversation if you want to keep private notes or let an app save data.
 
 - [Create and revise an artefact][create]
-- [Find a publication][find]
+- [Find earlier work][find]
 - [View, run and check a version][view]
-- [Review a version and send feedback][review]
+- [Ask Pi or keep a private note][review]
 - [Export a version][export]
 - [Fork a session][fork]
-- [Open the separate review form][form]
-- [Manage local documents][data]
+- [Write a note without opening the artefact][form]
+- [Save, share or delete app data][data]
 - [Check storage and remove temporary files][storage]
+- [Update or uninstall][update]
 
-[readme]: ../README.md
+[readme]: ../README.md#install
+[update]: #update-or-uninstall
 [create]: #create-and-revise-an-artefact
-[find]: #find-a-publication
+[find]: #find-earlier-work
 [view]: #view-run-and-check-a-version
 [review]: #ask-pi-or-keep-a-private-note
 [export]: #export-a-version
 [fork]: #fork-a-session
-[form]: #open-the-separate-review-form
+[form]: #write-a-note-without-opening-the-artefact
 [data]: #manage-local-documents
 [storage]: #check-storage-and-remove-temporary-files
 
 ## Create and revise an artefact
 
-Ask Pi to make an HTML artefact and publish it locally. Try this prompt.
+Try this prompt in Pi.
 
 > Make an artefact that shows how a solar eclipse works. Draw the Sun, Moon and Earth. Let me move the Moon and see
 > where the shadow falls.
 
-Pi can edit files in a working draft. Publishing saves a version in your local store. A publication contains
-`index.html` and any supporting files, up to 200 files and 16 MiB in total. Ask Pi to use the bundled libraries for
-diagrams, charts, maths and syntax highlighting. The viewer does not fetch libraries from the web.
+Type `/artefacts` and choose the diagram. To change it, continue the conversation.
 
-To revise the result, ask Pi to change the draft and publish a new version. Each publication keeps its own files and
-libraries. If Pi loses the response during publication, ask it to inspect the original operation before publishing
-again. Load `/skill:artefacts-authoring` for [tool examples and recovery instructions][skill].
+> Add a slider so I can move the Moon slowly. Keep the original diagram for comparison.
 
-[skill]: ../resources/skills/artefacts-authoring/SKILL.md
+Pi edits a draft. Each time Pi publishes it, you get a new version on your computer. You can reopen earlier versions
+even after Pi changes the draft.
 
-## Find a publication
+For charts, diagrams, maths or code examples, ask Pi to use the [built-in libraries][libraries]. The viewer doesn’t
+download libraries from the web. Each version can include up to 200 files and 16 MiB in total.
 
-Type `/artefacts` to see recent work on this branch. The first entry is the most recent selection. Select a title here
-to use **Comments**, **Follow** or **Run with data** when available. Row numbers follow the order on screen. **Reference
-1** means the first reference to that artefact on the branch.
+[libraries]: reference.md#offline-library-catalogue
 
-**Can comment** means you can open this version for comments on the current branch. **Read-only** lets you inspect a
-version without changing the selection. When space is tight, use the key above the results to read the shorter labels.
-Pi checks access again when you open a version.
+## Find earlier work
 
-Select an unpublished draft for instructions. If the draft belongs to this conversation, use `/tree` to find the branch.
-For another conversation, search all folders in `/resume` with the search term from the draft details. Check the
-conversation before continuing.
+Type `/artefacts` to reopen recent work. Your last selection appears first. Choose a title to comment, watch for updates
+or run an app with its saved data.
 
-Choose **Browse history** for work created in this session or **Search workspace** to find work across sessions. You can
-also type search terms after `/artefacts open`. For example, `/artefacts open {example}` searches for the literal text
-`{example}`. Use `/artefacts list` for JSON options.
+**Can comment** means you can discuss this version on the current branch. **Read-only** lets you look around without
+changing which version Pi will edit.
 
-**Library in browser · this workspace** opens the same scope in your browser. In Pi, search results and version history
-offer **Open for review** when this branch selects the same version and Pi can verify the destination for comments. If
-several entries refer to that version, choose the entry with `/artefacts`. You can always open a fixed version
-read-only. The browser library opens this way too. Browsing leaves the conversation selection unchanged.
+- Choose **Browse history** to look through this session’s work.
+- Choose **Search workspace** or type `/artefacts open solar eclipse` to find work across conversations in the same
+  folder.
+- Choose **Library in browser · this workspace** to browse in a read-only tab. To comment, go back to the search results
+  in Pi and choose **Open for review**. If several entries point to the same version, choose one with `/artefacts`.
+- For an unpublished draft, select its title to see where to resume. Use `/tree` to switch branches or `/resume` to
+  search all folders for another conversation.
 
-If Pi selects v2 and you want to discuss v1, open v1 and expand **Read-only**. Choose **Show the exact request for Pi**
-and copy the request into the conversation. It identifies v1 even if two titles match. A separate reference leaves your
-working draft and unpublished changes in place. Keep the browser address private.
+To discuss version 1 while you’re working on version 2, open version 1 and expand **Read-only**. Choose **Show the exact
+request for Pi** and paste it into the conversation. Pi can refer to the original without disturbing your draft.
 
-With no arguments, `/artefacts list` in Pi and `/artefacts gallery` in your browser start with artefacts created in this
-session. **Workspace** includes artefacts created in the same working directory. **Global** includes all origins in the
-active store. These filters describe where the artefact was created. A reference from another session keeps its original
-location, so it may appear in **Global** but not **Session**. A copy belongs to the session that created the copy.
+### Search other conversations
 
-```text
-/artefacts open solar eclipse
-/artefacts gallery global
-```
+`/artefacts list` and `/artefacts gallery` start with work created in this session. **This workspace** includes
+everything created in the same folder. To search all folders, use `/artefacts gallery global`. If you opened an artefact
+from another conversation, look for it where you first made it. A copy appears in the session that created the copy.
 
-Search includes titles and descriptions, even for unpublished drafts. It also checks static text in the latest published
-`index.html`. It ignores case and differences in spacing. It skips unpublished files, earlier versions, private comments
-and text created by scripts. If a large or complex page prevents a text search, choose **Search titles and
-descriptions**. Pi keeps the same words and scope. Choose **Include page text** to return to full search. If a published
-file is missing or damaged, clear the query to browse the list without searching page text.
+Keep the library link private. Anyone who can open it can choose **All workspaces** and read published versions from
+other conversations.
 
-In Pi, the search results show a matching passage when space permits. Select a row to see the details. Open the result
-directly or choose **Version history** to browse from the newest version back. Use **Previous page** and **Next page**
-in Pi to move between results. In the browser library, use **Previous results** and **Next results**. Choose **History**
-beside a title to compare versions. Expand **Artefact details** for the precise publication time in UTC.
+Search checks titles, descriptions and the text in the latest published page. It ignores case and spacing. It skips
+private comments, unpublished files, earlier versions and text added by scripts.
 
-In version history, use **Older versions** and **Newer versions** to change pages. **Back** in Pi or **Back to results**
-in the browser returns to the same search. Press Escape in Pi to cancel.
+If a page is too large to search, choose **Search titles and descriptions**. **Include page text** switches back. If a
+file is missing or damaged, clear the search to browse by title.
+
+Select a result to see the matching passage. Choose **Version history** in Pi or **History** in the browser to see
+earlier versions. **Back** in Pi and **Back to results** in the browser return to your search.
 
 ### Show artefacts in the Pi footer
 
@@ -102,72 +92,57 @@ Rich and Workflow include the widget. Use `/footer config` to add it to a custom
 
 ## View, run and check a version
 
-Type `/artefacts`, then use the arrow keys and Enter to select a published artefact. Pi shows each title, version and
-publication time. A conversation branch can select a version older than the latest publication.
+Type `/artefacts`, select a title with the arrow keys and press Enter. Check the version number if you’ve gone back to
+an earlier point in the conversation.
 
-Pi opens a local URL in your usual browser. Linux needs `gio open` and a desktop URL handler. Keep viewer and library
-URLs private. Anyone with local access to a live URL can read the content. Pi keeps the URL out of the conversation,
-including when the agent asks Pi to open a viewer.
+Pi opens the page in your usual browser. On Linux you need `gio open` and a default browser. Keep the link private.
+Anyone who can reach the viewer with the link can read the files. Pi keeps the link out of the conversation.
 
 ### Read the preview or inspect the source
 
-**Preview** shows a copy of `index.html` with supported CSS, SVG drawings and local PNG images. It omits authored
-scripts, forms, active links and external resources. Expand **Scripts off** for details or **Preview omissions** while
-following updates. If the page draws its contents with scripts, choose **Run** when available or ask Pi for a static
-alternative. **Source** still lets you inspect supported text files.
+**Preview** shows the page with scripts, forms and links turned off. Expand **Scripts off** to see what’s missing. If a
+diagram needs JavaScript, choose **Run** or ask Pi for a static version.
 
-Choose **Source** to read HTML, CSS, JavaScript, JSON, SVG, Markdown or plain text without running the code. Select a
-file to see its contents. You can also inspect supported PNG images here. Back and Forward restore the last reading
-position for each file while the page is open. If file selection fails in a review, choose **Retry source selection**.
-When Pi opens a version by its exact reference, you can also inspect the previous publication’s `index.html` if one
-exists. That view is read-only.
+Choose **Source** to inspect the code, text files or PNG images. Select a file to read it. Back and Forward remember
+your position in each file until you close the tab. If a file won’t open, choose **Retry source selection** if
+available.
 
 ### Watch revisions
 
-When Pi selects another version on this branch, the viewer offers to open it in a new tab. The original tab keeps your
-position, unsent comments and any running app. Choose **Keep reading** to dismiss the offer for that version until you
-reload the page. You can still open the version from **Follow**.
+When Pi switches versions, choose **Open version 2** to see the new version in a separate tab. The original tab keeps
+your place, unsent comments and any running app. **Keep reading** dismisses the offer until you reload.
 
-Choose **Follow** to watch Pi publish revisions or switch versions on the same branch. While visible, the preview checks
-for changes every two seconds. It tries to keep the same passage in view, or preserves your relative position if the
-passage is ambiguous. The last working version stays visible if an update fails. Scripts stay off and the preview is
-read-only.
+Choose **Follow** to watch the preview update as Pi works. The viewer tries to keep the same passage in view. If an
+update fails, you can still read the last version. Press Escape to return to your original comments and drafts.
 
-For example, if you opened version 1 and Pi publishes version 2, choose **Open version 2** to use the new version in its
-own tab. You can run the new version, export it or comment on it there. In **Follow**, choose **Exit Follow and return
-to version 1** or press Escape to return to your original comments and drafts.
+To run, export or comment on a new version, open it in its own tab.
 
 ### Run the page
 
-Choose **Run** to start the version on screen from its published `index.html`. For an artefact with [local
-documents][data], **Run with data** requests separate approval.
+Choose **Run** to interact with the page. If the app needs [saved data][data], choose **Run with data**.
 
-**Run** needs JavaScript and a browser that enforces [Connection-Allowlist] and reports its active policy. We tested
-Chromium 158. If the browser cannot confirm enforcement, the viewer shows **Scripts remain off**. Expand **Run
-unavailable** for preparation errors, such as a missing library. Open **Details** to see any problems that the HTML
-parser found in `index.html`. The parser cannot report runtime errors.
+If you see **Scripts remain off**, check that JavaScript is on and try a browser that supports [network
+restrictions][network], such as Chromium 158. Expand **Run unavailable** to check for a missing library or another
+problem with the page.
 
-Choose **Close** to discard the interactive state. Press Shift+Tab to return to **Close** if the page handles Escape.
-Edits already saved to local documents persist. To annotate the page, use **Preview**.
+**Close** ends the run. You’ll lose unsaved changes. If the page uses Escape for its own controls, press Shift+Tab to
+get back to **Close**. Return to **Preview** to add a comment.
 
-[Connection-Allowlist]: https://developer.chrome.com/blog/connection-allowlist-announcement
+[network]: https://developer.chrome.com/blog/connection-allowlist-announcement
 
 ### Check desktop and phone layouts
 
-Ask Pi to check a published version in light and dark mode. Pi uses a separate headless Chromium browser for four
-screenshots, at 1280×800 and 390×844. Install the matching browser with `pnpm exec playwright-core install chromium` in
-the checkout. Ask Pi to scroll to a specific vertical offset in CSS pixels to inspect a lower section.
+Run `pnpm exec playwright-core install chromium` in the extension folder. Then ask Pi to check the page on desktop and
+phone in light and dark mode.
 
-The report includes overflow, failed loads, console warnings and errors. Check the diagnostics even if the report says
-the check completed. The screenshots remain available to Pi until the session closes. The check has no access to
-comments or private documents.
+Pi takes four screenshots and reports anything that didn’t fit or failed to load. Ask Pi to scroll down to check a lower
+section. Pi can use the screenshots until the session closes. These checks can’t read your comments or saved app data.
 
 ### Close a viewer or library
 
-Run `/artefacts close`. Choose the title and version or the library scope. Pi shows when each viewer opened in UTC. Save
-or copy unfinished comments first. Choose **Close viewer** to revoke the URL for all tabs that use it. **Keep open**
-cancels the request. Closing a browser tab or choosing **Disconnect comments** leaves the viewer available to other
-tabs. Pi cannot close a page already loaded in your browser.
+Closing a tab leaves the link active. To stop anyone from opening it again, save your unfinished comments, type
+`/artefacts close` in Pi and choose **Close viewer** for the page or library. Other tabs can still display content
+they’ve already loaded.
 
 ## Ask Pi or keep a private note
 
@@ -178,49 +153,41 @@ you want to use. A shared link alone cannot grant someone access to your private
 If Pi doesn’t offer F8, choose **Copy code** in the tab, paste the code in Pi and press Enter. You can also type the
 code. Return to that tab and choose **Continue in this tab** after either method.
 
-The path to the saved Pi session must be absolute and free of symbolic links. This includes its parent directories. If
-the viewer reports a problem with the session path, reopen the session using the real path to the file. Then type
-`/artefacts` again. You do not need to move the artefact.
+If Pi reports a problem with the session path, reopen the session using its full path without symbolic links, then type
+`/artefacts` again. You don’t need to move the artefact.
 
 ### Add a comment
 
-- **Whole artefact** opens a comment on the version. This option also works in **Source**.
-- **Point on page** lets you click or tap a point, or use Tab and Enter. If a code appears, connect the tab and choose
-  **Point on page** again. Expand any collapsed sections first. Escape cancels picking. If you switch modes or reload
-  the preview frame before adding the comment, pick the element again. The editor keeps your text.
-- To quote a passage, choose **Select text**, select text across one or more paragraphs and choose **Comment on
-  selection**. Check the exact quotation above the editor before saving. The browser can select text behind another
-  element or outside a clipped area. If the quotation differs from what you intended, select the passage again. You can
-  switch to source without losing the quotation.
+- For a diagram, choose **Point on page**, then click or tap a detail. You can also use Tab and Enter. Expand any
+  collapsed sections first. Press Escape to cancel.
+- For a passage, choose **Select text**, highlight the words and choose **Comment on selection**. Check the quotation
+  above the editor. A browser selection can include words hidden behind another part of the page.
+- For a general question, choose **Whole artefact**. This also works in **Source**.
+
+If you need to connect the tab or reload the preview, choose **Point on page** again. The editor keeps your words.
 
 Choose **Ask Pi…** to check the question and what Pi will see. **Ask Pi** sends the question and asks for a reply.
 **Send only** adds it to the conversation without starting a reply. **Cancel** leaves a private note in **Comments**.
 
-Choose **Keep private** to save the note without opening the confirmation. Once the note is saved, the editor closes and
-clears the draft. **Disconnect comments** ends this tab’s access to private notes. It does not send anything.
+Choose **Keep private** to save the note for yourself. **Disconnect comments** hides your notes in this tab without
+sending them.
 
 ### Recover a draft
 
-The viewer saves the draft and its target as you type. Wait for **Draft saved privately** before reloading. Reopen the
-same version from the same point in the original conversation and pair again. Clearing the editor leaves the saved draft
-intact. Use **Discard draft** to remove it.
+Wait for **Draft saved privately** before reloading. Reopen the same version in the original conversation and connect
+the tab again. Clearing the text box leaves the saved draft in place. Choose **Discard draft** to delete it.
 
-If the conversation has moved on, choose **Whole artefact**, then **Find earlier draft**. The viewer looks on the
-current branch for the most recent draft of that version and binding. Choose **Copy draft here** to resume or **Dismiss
-earlier draft** to keep both points unchanged. Search is available until you save, discard or submit a draft at the
-current point. It stops at a previous discard or submission.
+If the conversation has moved on, choose **Whole artefact**, then **Find earlier draft**. Choose **Copy draft here** to
+continue writing. Look for the draft before saving or discarding another on this branch. The search stops at the last
+submitted comment or discarded draft.
 
-If Pi cannot reopen the current point, a warning tells you that text stays in the tab. Reloading loses any unsaved text.
-You can still use **Keep private** to keep a local comment.
+If the viewer says your words are only in this tab, copy them or choose **Keep private** before reloading.
 
-If another tab changes the draft, compare the two versions. **Use saved draft** replaces the editor contents. **Keep my
-edits** saves the text and target in this tab. If Pi cannot confirm a save, use **Retry draft**. If a new selection
-conflicts with a saved draft, choose **Use selected text** to move the draft or **Use saved draft** to keep the original
-target.
+If two tabs have different edits, compare them. **Use saved draft** loads the saved copy. **Keep my edits** saves the
+words and selection in this tab. **Use selected text** attaches your draft to a new passage.
 
-After an unconfirmed submission, retry the same comment. The viewer warns if reloading would lose the attempt. If the
-browser kept the attempt across a reload, choose **Whole artefact** or **Comment** and pair again to retry. Check
-**Comments** before choosing **Use a new submission** to avoid a duplicate.
+If you’re unsure whether a draft was saved, choose **Retry draft**. For a comment, retry the same save. Check
+**Comments** before choosing **Use a new submission** so you don’t create a duplicate.
 
 ### Locate and edit comments
 
@@ -236,26 +203,27 @@ choosing **Refresh comments**.
 
 ### Share feedback and read replies
 
-1. Open **Comments** and choose **Ask Pi…** beside a note. To share several at once, select them on the current page and
-   choose **Share selected…**.
-2. Check the conversation, title, version and the comments with their targets. Choose **Ask Pi** to request a reply in
-   that conversation now or **Send only** to share the comments without requesting a reply. Both choices end the
-   pairing. Unselected comments and drafts stay private.
-3. Look in the Pi conversation for the receipt. If Pi received the comments but could not start, type “Please answer my
-   comments” there. You do not need to share them again. After another turn or a reload, use `/artefacts` to reopen the
-   viewer before asking a new question. A request can finish without a saved answer. Pi can still answer on that branch
-   after publishing a revision. Checking out another version ends reply access for those comments.
-4. Pair again on the current version. For a question about a previous version, expand **Earlier comments**. Choose
-   **Replies** beside a sent comment to see the original version and newest replies first. Use **Older replies** to
-   continue or **Newest replies** to refresh. Press Escape to return.
+Open **Comments** and choose **Ask Pi…** beside a note. To send several notes together, select them on the same page and
+choose **Share selected…**. Check the conversation, version and selection before sending. Other notes and drafts stay
+private.
 
-If the browser could not confirm delivery, reopen the artefact from Pi and reconnect in **Comments**.
+Watch for the answer in Pi. If Pi received your question but didn’t start a reply, type “Answer my comments” in that
+conversation. You don’t need to send the question again.
 
-- **Sent** means Pi received the comment. You cannot edit or delete it. You do not need to send it again.
-- If you can still edit the note, it remains private.
-- If you see **Check delivery**, choose it to check the conversation and the saved session. If the message is missing
-  from both, the comments become private and editable again. An inconclusive check leaves the comments pending. The
-  check never sends feedback.
+Sending disconnects the tab from your private notes. To read a saved answer, reconnect in **Comments** and choose
+**Replies** beside the question. On a newer version, look under **Earlier comments**. Some answers appear only in Pi.
+
+To ask another question after Pi replies or reloads, reopen the page with `/artefacts`. Pi can still answer a question
+after publishing a revision. If you check out a different version, Pi can no longer add replies to those comments.
+
+#### Did Pi get my question?
+
+If you’re unsure, reopen the artefact from Pi and reconnect in **Comments**.
+
+- **Sent** means Pi received your comment. It’s part of the conversation and you can no longer edit or delete it.
+- If you can edit the note, it’s still private.
+- **Check delivery** looks for your message without sending it again. If the message is missing from both the
+  conversation and the saved session, you can edit it again. If Pi can’t tell, the comment stays pending.
 
 ### Locate comments on a revision
 
@@ -271,113 +239,87 @@ the candidates. Choose **Confirm placement** or press Escape to cancel.
 - For an element, use **Place pin** if the original has gone, **Move pin** to adjust a marker or **Pick another
   element** to replace a suggestion.
 
-Confirm the new position. It applies only to the displayed version. The original target stays unchanged. Use **More
-earlier comments** to continue, even after an empty page, or **Newest earlier comments** to refresh and check an
-uncertain save. Collapsing **Earlier comments** hides the earlier markers.
+Confirm the new position. This moves the marker only on the current version. The original stays as it was. To hide
+earlier markers, collapse **Earlier comments**.
 
 ## Export a version
 
-Choose **Export** in the viewer. Check the version number before downloading. Every format uses the published
-`index.html` of the opening version, even while you inspect another file. Exports exclude review comments, local
-application data and changes made during a run. Pi suggests a filename based on the title and version.
+Choose **Export** and check the version number. Pi exports the published page, even if you’re reading a different file
+in **Source**. The download leaves out comments, saved app data and changes made during a run.
 
 - **Download static HTML** saves a self-contained, script-free copy. Charts that depend on scripts may be missing. If Pi
   had to omit content, open **Export details** in the file to see what changed.
-- **Download PNG** captures the full static page in light mode with a 1280×800 viewport. Above 33,554,432 pixels, choose
-  PDF.
+- **Download PNG** saves the full page in light mode. If the page is too long, choose PDF.
 - **Download PDF** creates a static copy sized to fit A4 paper. If the content is too wide, use PNG or static HTML.
 - **Download interactive HTML** includes the published scripts. Open the file directly in a browser and choose **Run**
   each time. **Close** stops the scripts and discards changes. A local file cannot enforce the same network restrictions
   as the viewer. Run only scripts that you trust, preferably offline.
 
-When you open **Export**, Pi checks whether it can include the scripts and assets in a standalone file. A page that
-loads Pi’s local document library needs the viewer. Use static HTML to save the published content.
+An app that uses Pi’s local documents needs the viewer to run. You can still download a static copy.
 
 PNG and PDF keep the sections that you opened in **Preview**. If you go straight to **Source**, the published defaults
 apply. Choose **Expand all sections in PNG and PDF** to include every section without changing the preview. Both formats
-wrap long lines of code and need the same managed browser as the [layout check][checks]. HTML downloads work without it.
-If a download fails, read the explanation in **Export** and check the [interactive export restrictions][restrictions].
+wrap long lines of code and need the [same browser as the layout check][checks]. HTML downloads work without it.
 
 [checks]: #check-desktop-and-phone-layouts
-[restrictions]: reference.md#interactive-html-export
 
 ## Fork a session
 
-If the original artefact has never been published, a fork gets an independent copy of the current working draft. Pi does
-not save a snapshot of the files at each conversation entry.
+To try a different idea without losing the original, type `/clone` at the end of a saved conversation. Use the same
+working folder for both sessions.
 
-To continue editing a published artefact in another session, use `/clone` at the end of the saved conversation in the Pi
-terminal. The two sessions must use the same working directory. If the working files differ from the selected version,
-Pi offers a choice for each affected artefact.
+If you’ve changed a published artefact, Pi asks where to start.
 
-Pi recreates labels when it copies a conversation. If a fork differs from the latest saved conversation only in its
-labels, the extension offers the same choice. It always requires your approval to copy unpublished changes to a
-published artefact.
+- **Start from version** opens the selected version. Escape chooses this option too.
+- **Copy the working draft** includes your unpublished changes. You can edit each copy independently.
 
-- **Start from version** uses the selected publication. Pressing Escape also chooses this option.
-- **Copy the working draft** copies the files as they were when the prompt opened. Your changes stay unpublished. You
-  can edit the two drafts independently. Pi labels an empty draft explicitly. This can happen when the agent publishes
-  files directly without editing the draft.
+If you’ve never published the artefact, Pi copies the current draft. Pi doesn’t keep a draft for every message.
 
-A fork from an earlier point starts with the version selected at that point. Later edits stay in the original session.
-If you fork from before the first publication, Pi warns you and leaves that artefact out of the fork. Reopening a fork
-keeps any draft that Pi already copied.
+If you fork from an earlier point, you get the version selected there. Changes after that point stay in the original
+conversation. A fork from before the first publication leaves out an artefact that you published later.
 
-## Open the separate review form
+## Write a note without opening the artefact
 
-Use `/artefacts-review` to edit a private draft without loading the page. To discard a draft, use
-`/artefacts-review discard`. Choose a publication on this branch. Type the eight-character code from the browser in Pi,
-press Enter and choose **Continue to private review** in the original tab. The form runs without scripts and expires
-after two minutes. Choose **Close** in the browser or press Escape in Pi to end the session. If the browser loses the
-save response, resubmit the original request before expiry.
+Type `/artefacts-review` to write a private draft without opening the artefact. Choose a version, enter the browser code
+in Pi and press Enter. In the original tab, choose **Continue to private review**. The form expires after two minutes.
+Choose **Close** or press Escape in Pi to finish.
 
-Reopen the draft at the same point in the original saved conversation, with the same version and binding. Restarting Pi
-opens the last saved entry. In Pi’s conversation tree, use the `all` filter and choose **No summary** if prompted. Pi
-selects the parent of a user or custom message and hides some entries even with that filter. The form requires a point
-that Pi can select directly. Use the viewer to [find an earlier draft][draft] on the same branch. Forks, other branches
-and copies of the session file cannot recover that draft.
-
-Use `/artefacts-review annotate` to choose a version and list its comments. **Add annotation** adds a local
-whole-artefact comment without changing the draft. You can also read quotations and pin context. Locate pins in
-**Preview**. **Older annotations** shows the next page. The form closes if the conversation point or binding changes.
-You can reopen annotations later from the original session file and workspace if the branch still selects the binding
-and version.
+- To reopen the draft, return to the same point in the original conversation. If you’ve moved on, [find the earlier
+  draft][draft] in the viewer. Forks and copies of the session don’t include private drafts.
+- To discard it, type `/artefacts-review discard`.
+- To read comments or add a note about the whole page, type `/artefacts-review annotate`. **Add annotation** saves a
+  private comment and leaves your draft alone. To see pins on the page, open **Preview**.
 
 [draft]: #recover-a-draft
 
 ## Manage local documents
 
-An artefact such as a notebook can store documents locally between runs. Ask Pi to enable application data when
-publishing it. Turning off the feature in a later publication does not delete documents. Publishing alone never grants
-access.
-
-Use the original publication to manage local documents. References, including those in a cloned session, do not grant
-access to the documents.
+Ask Pi to let a notebook save your entries or a diagram remember your settings. Manage this data from the original
+conversation. Copies and cloned sessions don’t get access. Publishing a new version doesn’t give the app permission to
+read your data. Turning off storage in a later version leaves your documents intact.
 
 ### Let the page use its documents
 
-In a saved Pi session, open the latest version from the original branch with `/artefacts`. Choose **Run with data** and
-check the title and version in Pi. Pi selects **Don’t allow** by default. If you choose **Allow for this run**, the page
-can read, create, change and delete documents for this run. Save your work before closing the run, changing branches,
-selecting another version, publishing an update or reloading Pi. Any of these actions can end access.
+Open the latest version from the original branch with `/artefacts`. Choose **Run with data** and check the title and
+version in Pi. **Allow for this run** lets the app read, create, change and delete its own documents until the run ends.
+**Run** and automated screenshots can’t access them.
 
-If a save fails, copy unsaved work before closing. Reopen the current version and check the saved document before
-retrying. Each new run needs approval. **Run** and automated screenshots have no access.
+Save before closing the app, switching branches or versions, publishing an update or reloading Pi. If a save fails, copy
+your work before closing and check the saved document when you reopen the app.
 
-### Let the agent read documents
+### Let Pi read your documents
 
-Run `/artefacts data` and choose an artefact to inspect its documents without revealing their contents. To let the agent
-read those documents, run `/artefacts data-grant` and choose the same artefact. The branch must select the latest
-published version with data enabled.
+Type `/artefacts data` to see the number of saved documents. To let Pi read them, return to the original branch. The
+latest version must be selected there and have app data enabled. Type `/artefacts data-grant` and choose the app.
+Approve in the browser within two minutes. Pi can read the documents but can’t change them. The app’s own permission is
+separate.
 
-Review the request in the separate browser page. The page shows no keys or values. Approve only if you are willing to
-share the contents. Values that the agent reads can enter the model context and Pi transcript. The terminal can cancel
-the request but cannot approve it. The review expires after two minutes.
+Pi may send the contents to the model and include them in the conversation. To stop further reads, run
+`/artefacts data-grant` again and choose **Revoke agent access**. You can do this even while Pi is reading. Revoking
+access doesn’t erase anything already in the conversation.
 
-Run `/artefacts data-grant` again and choose **Revoke agent access** to stop sharing. The agent has read-only access,
-independent of the page’s permission. Only one grant can be active. Publishing, changing the binding, navigating
-branches or reloading Pi requires fresh consent. Even a cancelled navigation can revoke access. You can revoke access
-while Pi is reading. Values already shared can remain in the transcript.
+You can share one app’s documents at a time. Publishing a version, switching versions or branches, or reloading Pi ends
+access. Even starting a branch switch and cancelling it can end access.
 
 ### Back up documents
 
@@ -386,66 +328,69 @@ store. Pi shows the document count and location. If Pi displays a link, choose *
 backup path** or **Show backup path** to find the file. Open a copy in a text editor to read the document keys, values
 and revisions. Keep the file private. Pi keeps previous backups and has no restore command.
 
-A missing database produces no file. An existing empty database produces an empty backup. If documents change
-mid-backup, Pi discards the partial file. Try again for the new revision.
+If the app has never created a database, Pi skips the backup. If a document changes during the backup, Pi discards the
+partial file. Try again.
 
 ### Remove live data
 
-Select the latest published version on this branch. Run `/artefacts data-remove` and choose the artefact. Check the
-title, version and document count in the browser before confirming. Removal deletes the live documents across all
-versions. Pi keeps the artefact, backups and operation records. Removal does not securely erase files.
+To delete an app’s saved documents, select its latest version, type `/artefacts data-remove` and choose the app. Check
+the title, version and document count before confirming in the browser.
 
-Choose **Cancel** in the browser or **Cancel removal** in Pi to keep the data. Closing the tab leaves the request open
-until the two-minute review expires. Changes to the selection or data invalidate approval. Pi can cancel the operation
-until its final transaction check. Read the outcome in Pi.
+This deletes documents for **all versions** of the app. Pi keeps the artefact, backups and a record of the deletion.
+Deleting documents doesn’t securely erase files.
 
-If you are unsure whether removal succeeded, run `/artefacts data-remove` in the same session before changing the
-selection. Choose the same artefact. Checking out even the same version again ends access to the earlier receipt from
-this picker. Pi can show the last recorded removal and its time. Choose **Done** to keep any new documents. **Review
-current documents for removal** starts a separate request that needs fresh approval.
+Choose **Cancel** in the browser or **Cancel removal** in Pi to stop. Closing the tab leaves the request open for up to
+two minutes. Check the result in Pi.
+
+If you’re unsure what happened, run `/artefacts data-remove` again in the same session before switching or reselecting
+versions. Choose the same app to see the last recorded deletion. Choose **Done** to keep any new documents.
 
 ## Check storage and remove temporary files
 
-Use `/artefacts config` or `/artefacts` to check the active storage directory. By default Pi uses `artefacts` in its
-agent directory. Save an absolute path with `/artefacts config storageRoot <absolute path>` and reload Pi to apply it. A
-trusted project’s `.pi/artefacts.json` can override your agent setting. Changing the path does not move your existing
-data.
+Type `/artefacts config` to see where Pi saves your work. By default Pi uses the `artefacts` folder in its agent
+directory. To change the folder, type `/artefacts config storageRoot <absolute path>` and reload Pi. This doesn’t move
+your files. A trusted project can override the setting in `.pi/artefacts.json`.
 
-Use a local APFS or HFS volume on macOS, or ext4, XFS, btrfs or tmpfs on Linux. For private review, keep the original
-session file at a path without symbolic links. Use APFS on macOS. On Linux, private review requires glibc with `statx`
-support, readable procfs mount information and a filesystem that reports file creation time and mount identity. Cleanup
-also needs file creation times.
+Use a [supported local filesystem][filesystems]. For private notes, keep the original session file at a path without
+symbolic links.
 
-Run `/artefacts usage` to see logical sizes for editable drafts, publications, shared libraries, operation records and
-application data. Like the catalogue, usage defaults to the current session. Use `/artefacts usage workspace` or
-`/artefacts usage global` to include other sessions. Pi counts each draft where it was created. All versions and
-application data count towards the original artefact, even when you publish through a reference in another workspace.
-Shared libraries can appear in multiple reports. The totals exclude temporary files, caches, comments, exports, backups
-and some metadata. They cannot predict how much disk space cleanup will recover.
+Type `/artefacts usage` to see how much space this session’s work takes up. Add `workspace` for the current folder or
+`global` for all folders. Shared libraries can appear in several reports. The totals exclude comments, exports, backups,
+temporary files and caches, so they won’t tell you exactly how much space cleanup will free.
+
+[filesystems]: reference.md#filesystems
 
 ### Remove temporary draft copies
 
-When Pi inherits an unpublished draft, it saves a temporary copy of the files to create an independent working draft.
-Run `/artefacts cleanup` while Pi is idle to choose a temporary copy from the current session. The list shows up to five
-copies per page. Each row shows the title and original size. You can move between pages or press Escape to cancel.
+Pi can leave temporary files behind when it copies a draft into a new session. Type `/artefacts cleanup` in that
+session. Check the title and size, then choose **Remove files**. Your working draft, published versions, comments and
+app data stay in place.
 
-Review the selection before confirming. Removal keeps the working draft, published versions, shared libraries, comments
-and application data. **Resume removal** continues a deletion that you already approved. Some of those files may have
-been removed, so the original size can exceed the space that you will recover.
+If Pi stops partway through, run the command again. Choose **Resume removal** for the same copy number. If the number is
+missing, don’t select another copy.
 
-Check the store, title and size before choosing **Remove files**. Pi selects **Keep files** by default. Use the arrow
-keys to page through the details on a small terminal. If Pi shows **Confirm deletion**, press the two indicated keys in
-order. If the result is uncertain, reopen `/artefacts cleanup` in the same session and look for the same copy number. If
-the number is missing, do not retry with another copy.
+### Remove temporary files after publishing
 
-### Remove publication staging files
+Type `/artefacts cleanup publications` to see temporary files that Pi no longer needs for publishing. Check the title,
+version and result, then choose **Remove files**. Your draft and version history stay in place.
 
-Run `/artefacts cleanup publications` while Pi is idle. The list shows up to four publication attempts per page in the
-current session. You can remove temporary files after a successful publication. Pi also lists failed attempts if another
-publication changed the latest version and Pi recorded that file collection finished. Pi keeps files from attempts that
-could still resume or lack a record of completed collection.
+If Pi stops partway through, run the command again and choose **Resume removal** for the same item. The original size
+includes any files already removed.
 
-Check the title, version and outcome before choosing **Remove files**. Pi selects **Keep files** by default. Removal
-keeps the working draft, version history, shared libraries and publication receipts. If Pi stops during removal, run
-`/artefacts cleanup publications` again in the same session and choose **Resume removal** for the approved attempt. The
-original size includes any files already removed.
+## Update or uninstall
+
+Before the first release, updates can change how Pi stores artefacts. Pi can’t convert older folders. To keep your
+existing work, leave the old folder intact. Before updating, use `/artefacts config storageRoot <absolute path>` to
+choose a new, empty folder.
+
+In the extension folder, run
+
+```sh
+git pull --ff-only
+pnpm install --frozen-lockfile
+pnpm build
+```
+
+Reload Pi and start a new session.
+
+To uninstall, run `pi remove "$PWD"` from the extension folder.

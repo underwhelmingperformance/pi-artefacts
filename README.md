@@ -1,54 +1,46 @@
 # pi-artefacts
 
-Ask Pi to build an explanation, a chart or a small app and open it in your browser. Keep working in the same
-conversation, pin comments to the result and watch Pi publish revisions. Your artefacts stay on your computer.
+Build a diagram, chart or small app with Pi and open it in your browser. Point to a detail, ask a question or request a
+change. You can return to any version. Your artefacts stay on your computer.
 
 > Generate me an artefact to explain how a solar eclipse works.
 
 [![Pi creates a solar eclipse diagram. Choosing Run lets you move the Moon into totality.][create-preview]][create]
 
-[Watch the walkthrough (MP4)][create] · [How we recorded the demos][recording]
-
-The demos use scripted replies. Pi and the browser run the extension in fresh local sessions.
+[Watch the walkthrough (MP4)][create]
 
 [create-preview]: docs/demos/create.webp
 [create]: docs/demos/create.mp4
-[recording]: docs/development.md#record-the-demos
 
 ## Install
 
-Use Pi 1.10.0, pnpm 12.11.2 and Node 24.15 or later in the 24.x series, or Node 26 or newer. Supported platforms are
-macOS on Apple silicon with arm64 Node, and Linux on arm64 or x64.
-
-From the root of this checkout, run
+You need Pi 1.10.0, pnpm 12.11.2 and Node.js 24.15 or later in the 24.x series, or Node.js 26 or newer. Use Linux (x64
+or arm64) or an Apple silicon Mac with arm64 Node.js.
 
 ```sh
+git clone https://github.com/underwhelmingperformance/pi-artefacts.git
+cd pi-artefacts
 pnpm install --frozen-lockfile
 pnpm build
 pi install "$PWD"
 ```
 
-Keep the checkout in place. Start Pi or type `/reload` in an existing session. Run `/artefacts config` to see where Pi
-saves your work. To uninstall, run `pi remove "$PWD"` in the same directory.
+Start Pi or type `/reload` in an open session. Keep the folder in place. Pi loads the extension from there.
 
-The storage format can change before the first release. If you tried an earlier build, keep its store intact. Before
-updating, use `/artefacts config storageRoot <absolute path>` to select a new, empty directory. Pull the changes, repeat
-the first two commands and reload Pi. Use a new session for the new store. Pi cannot migrate earlier stores.
+[Update or uninstall][update]
+
+[update]: docs/guide.md#update-or-uninstall
 
 ## Create and explore
 
-Ask Pi to make an HTML artefact and publish it locally. On an empty branch, type `/artefacts` and choose **Insert
-example prompt** to start. You can edit the prompt before sending it. For the eclipse example, try asking for buttons to
-show the different phases. Pi can use bundled libraries for diagrams, plots, equations and syntax highlighting.
+Type the prompt above, or choose **Insert example prompt** from `/artefacts` in a new conversation. Add “Give me a
+slider to move the Moon” and send the prompt.
 
 1. When Pi finishes, type `/artefacts` and select your artefact.
-2. Read the **Preview** in your usual browser or choose **Source** to inspect the files. Both leave scripts off.
-3. Choose **Run** to try the interactive page. **Close** takes you back to the preview.
+2. Read the **Preview** or choose **Source** to see the files. Neither runs the code.
+3. Choose **Run** to move the Moon. **Close** takes you back to the preview.
 
-Keep the viewer URL private. Anyone who can reach the local viewer with that link can read the files. If the browser
-cannot enforce the network restrictions for **Run**, you can still [read the preview and inspect the source][viewer].
-
-[viewer]: docs/guide.md#view-run-and-check-a-version
+Keep the browser link private. Anyone who can reach the viewer with that link can read the files.
 
 ## Ask Pi about a detail
 
@@ -59,13 +51,13 @@ the code at the prompt in Pi. Return to the browser and choose **Continue in thi
 - For a passage, choose **Select text**, highlight the words and choose **Comment on selection**.
 - For a question about the entire page, choose **Whole artefact**.
 
-Write your question and choose **Ask Pi…**. Check the conversation, the selection and your words. **Ask Pi** sends the
-question and requests a reply. **Cancel** keeps the note private.
+Try “Why can’t I see the corona?” Choose **Ask Pi…** to check which conversation will receive your question. Choose
+**Ask Pi** to send it or **Cancel** to keep it private.
 
 Watch Pi respond in the terminal. To read a saved answer, open **Comments**, reconnect and choose **Replies** beside
 your question. On a newer version, look under **Earlier comments**.
 
-Want to think it over? Choose **Keep private**. You can ask Pi about the note later from **Comments**.
+To save a thought for later, choose **Keep private**. You can send it from **Comments** whenever you’re ready.
 
 [![Ask Pi why the corona disappears outside totality.][review-preview]][review]
 
@@ -77,9 +69,10 @@ Want to think it over? Choose **Keep private**. You can ask Pi about the note la
 
 ## Follow revisions
 
-When Pi publishes a change, choose **Open version 2** to see the revision in a new tab or **Keep reading version 1** to
-dismiss the offer. Choose **Follow** to watch new previews appear as Pi works. **Exit Follow** returns you to the
-original version and your comments.
+Ask Pi to show what happens at totality. Choose **Open version 2** to see the result in a new tab. Your original tab
+keeps your place and your comments.
+
+Choose **Follow** to watch the diagram change as Pi works. **Exit Follow** takes you back to the original.
 
 [![The revised explanation appears beside a new illustration of the corona.][revisions-preview]][revisions]
 
@@ -90,13 +83,14 @@ original version and your comments.
 
 ## Find earlier work
 
-Type `/artefacts` to reopen recent work. Choose **Browse history** to find earlier versions or **Search workspace** to
-search across sessions. You can also type `/artefacts open corona` to search for “corona”. Use `/artefacts gallery` to
-browse this session in your browser. In Pi, choose **Open for review** on a search result or in version history to
-comment on the version selected on this branch. The browser library opens versions read-only.
+Type `/artefacts` to reopen recent work or `/artefacts open corona` to search for “corona”. Choose **Browse history**
+for older versions or **Search workspace** to look across conversations.
 
-If you use `pi-session-footer`, the [Artefacts widget][footer] shows the selected version or the number of artefacts on
-this branch.
+Use `/artefacts gallery` to browse in a read-only tab. Keep the library link private. It gives access to all workspaces.
+To comment, choose **Open for review** in Pi when available.
+
+If you use `pi-session-footer`, the [Artefacts widget][footer] shows your current version or a count of available
+artefacts.
 
 [footer]: docs/guide.md#show-artefacts-in-the-pi-footer
 
@@ -106,17 +100,17 @@ this branch.
 
 [gallery-preview]: docs/demos/gallery.webp
 [gallery]: docs/demos/gallery.mp4
-[find]: docs/guide.md#find-a-publication
+[find]: docs/guide.md#find-earlier-work
 
 ## Let an app remember a choice
 
-Ask Pi to add local storage to an artefact. Choose **Run with data** and approve access in Pi. The page can read and
-change its own documents for this run. Save before you close, switch branches or versions, publish an update or reload
-Pi. Each new run needs approval, and Pi needs separate permission to read the data.
+Ask Pi to make the diagram remember your favourite eclipse phase. Choose **Run with data** and approve access in Pi.
+Save before closing the app or switching versions. Each run needs your approval. Pi needs separate permission to read
+the saved data.
 
 [![Save a favourite eclipse phase and restore it in a new run.][data-preview]][data]
 
-[Watch a setting persist (MP4)][data] · [Permissions, backup and deletion][documents]
+[Watch the app remember a choice (MP4)][data] · [Permissions, backup and deletion][documents]
 
 [data-preview]: docs/demos/data.webp
 [data]: docs/demos/data.mp4
@@ -124,12 +118,13 @@ Pi. Each new run needs approval, and Pi needs separate permission to read the da
 
 ## Save a copy
 
-Open **Export** and download static HTML to read offline. It leaves out scripts, comments and application data. The
-layout can change. Interactive HTML includes scripts and has weaker network isolation. Only choose **Run** in an
-exported file if you trust the code.
+Choose **Export** and download static HTML to read offline. The copy leaves out scripts, comments and app data. Some
+diagrams may look different or need scripts to appear.
 
-For PNG, PDF and automated screenshots, install the separate headless browser with
-`pnpm exec playwright-core install chromium` in the checkout.
+An interactive HTML file can make network requests that the viewer would block. Only choose **Run** in an exported file
+if you trust the code.
+
+For PNG, PDF or screenshots, run `pnpm exec playwright-core install chromium` in the extension folder.
 
 [![Download a static HTML file and open it offline.][export-preview]][export]
 
@@ -141,11 +136,8 @@ For PNG, PDF and automated screenshots, install the separate headless browser wi
 
 ## Documentation
 
-- [User guide][guide] covers commands, private review, session forks, recovery and cleanup.
-- [Authoring skill][skill] explains how Pi creates, publishes and checks an artefact.
-- [Development][development] covers builds, tests, Nix and recording the demos.
-- [Architecture][architecture] explains how the extension is organised. The [technical reference][reference] covers
-  command results, storage and browser isolation.
+[User guide][guide] · [Authoring skill][skill] · [Development][development] · [Architecture][architecture] · [Technical
+reference][reference]
 
 [guide]: docs/guide.md
 [skill]: resources/skills/artefacts-authoring/SKILL.md

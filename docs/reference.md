@@ -126,6 +126,10 @@ filesystem type and local mount flag. Linux compares Node’s filesystem query w
 from ext2 and ext3. A failed native call or validation prevents access. The store uses `fs-native-extensions` for kernel
 locks. Both dependencies provide prebuilt binaries. Installation disables Koffi’s build hook.
 
+Private notes also depend on the filesystem that contains the Pi session file. On macOS, use local APFS. Linux requires
+glibc with `statx`, readable mount information in procfs and a filesystem that reports file creation times and mount
+IDs.
+
 ### Drafts
 
 `Drafts` in `src/storage/drafts.ts` creates, reopens, clones and collects HTML drafts. Pass the existing store scope and
